@@ -22,7 +22,7 @@ import webbrowser
 import zipfile
 
 APP_NAME = "茂哥TV 直播源测速工具"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 WELCOME_TEXT = "欢迎使用茂哥影视"
 WELCOME_URL = ("https://wj.lmlcyp.ccwu.cc/"
                "?p=%E8%8C%82%E5%93%A5%E5%BD%B1%E8%A7%86%2F")
@@ -108,11 +108,11 @@ def _release_from_cdn():
     """API 不可达时，用国内可访问的 CDN/镜像读取源码里的 APP_VERSION。"""
     errors = []
     candidates = (
-        f"https://cdn.jsdelivr.net/gh/{UPDATE_REPO}@main/speed_tool/maoge_speedtool.py",
+        f"https://cdn.jsdelivr.net/gh/{UPDATE_REPO}@main/maoge_speedtool.py",
         f"https://gh-proxy.com/https://raw.githubusercontent.com/{UPDATE_REPO}"
-        "/main/speed_tool/maoge_speedtool.py",
+        "/main/maoge_speedtool.py",
         f"https://ghfast.top/https://raw.githubusercontent.com/{UPDATE_REPO}"
-        "/main/speed_tool/maoge_speedtool.py",
+        "/main/maoge_speedtool.py",
     )
     for url in candidates:
         try:
@@ -214,7 +214,7 @@ def resource_root() -> Path:
 
 
 def asset_path(name: str) -> Path:
-    """图标等界面资源：打包后在 _MEIPASS/assets，源码运行时在 speed_tool/assets。"""
+    """图标等界面资源：打包后在 _MEIPASS/assets，源码运行时在同目录 assets。"""
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / "assets" / name
     return Path(__file__).resolve().parent / "assets" / name

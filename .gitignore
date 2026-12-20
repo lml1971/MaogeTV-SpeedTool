@@ -1,0 +1,5 @@
+# Python / PyInstaller 本地产物
+__pycache__/
+*.py[cod]
+build/
+dist/

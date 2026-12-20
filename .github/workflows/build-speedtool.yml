@@ -1,0 +1,99 @@
+name: 打包 Windows 单文件测速工具
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "speedtool-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows EXE + 冒烟测试
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build one-file EXE
+        run: pyinstaller --noconfirm --clean MaogeTV-SpeedTool.spec
+
+      - name: Build console self-test binary
+        shell: pwsh
+        run: |
+          $source = Get-Content -Raw MaogeTV-SpeedTool.spec
+          $source = $source.Replace('name="MaogeTV-SpeedTool"', 'name="MaogeTV-SpeedTool-Console"')
+          $source = $source.Replace('console=False', 'console=True')
+          Set-Content -Encoding utf8 MaogeTV-SpeedTool-Console.spec $source
+          pyinstaller --noconfirm --clean MaogeTV-SpeedTool-Console.spec
+
+      - name: Verify bundled resources and pipeline
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          & .\dist\MaogeTV-SpeedTool-Console.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "EXE self-test failed with exit code $LASTEXITCODE" }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: MaogeTV-SpeedTool-windows-x64
+          path: dist/MaogeTV-SpeedTool.exe
+          if-no-files-found: error
+
+      - name: Publish release on version tag
+        if: startsWith(github.ref, 'refs/tags/speedtool-v')
+        uses: softprops/action-gh-release@v3
+        with:
+          name: 茂哥TV 测速工具 ${{ github.ref_name }}
+          body: |
+            Windows x64 单文件版，无需安装 Python；只发布 `MaogeTV-SpeedTool.exe`，不打包 ZIP。
+
+            用法：选好测试源目录、输出目录和处理选项，点「开始测速」。
+
+            功能：
+            - 批量测速直播源：首包耗时 + 实测清晰度，按需排序
+            - 死链探测三档策略（严格 / 保守 / 不删），组播 rtp/udp 源始终保留
+            - 清晰度实测：首次使用如未安装 FFprobe，会询问是否自动下载
+            - 测速 / 死链 / 清晰度三组超时、并发、预算可分别设置
+            - 在线检测更新，支持加速镜像下载
+            - 窗口按屏幕自适应，可随手拖动缩放；标题旁「欢迎使用茂哥影视」可点击直达
+          files: |
+            dist/MaogeTV-SpeedTool.exe
+          generate_release_notes: true
+
+      - name: Keep only the latest release
+        if: startsWith(github.ref, 'refs/tags/speedtool-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $current = "${{ github.ref_name }}"
+          $tags = gh release list --limit 100 --json tagName --jq '.[].tagName'
+          foreach ($tag in $tags) {
+            if ($tag -like 'speedtool-v*' -and $tag -ne $current) {
+              Write-Host "删除旧发布：$tag"
+              gh release delete $tag --yes --cleanup-tag
+            }
+          }
+          # 清掉没有对应 Release 的残留旧标签
+          $remote = git ls-remote --tags origin 'refs/tags/speedtool-v*'
+          foreach ($line in $remote) {
+            if (-not $line) { continue }
+            $tag = ($line -split 'refs/tags/')[1] -replace '\^\{\}$', ''
+            if ($tag -like 'speedtool-v*' -and $tag -ne $current) {
+              Write-Host "删除旧标签：$tag"
+              git push origin --delete $tag
+            }
+          }

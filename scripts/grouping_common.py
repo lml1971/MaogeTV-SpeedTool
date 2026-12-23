@@ -22,7 +22,14 @@ VALID_SCHEMES = ("http://", "https://", "rtp://", "rtsp://", "udp://")
 HTTP_SCHEMES = ("http://", "https://")
 GENRE_SUFFIX = "#genre#"
 UNGROUPED = "未分组"
-MGOU_GROUP = "茂哥TV"
+# 语义归类失败且上游组名不可用时，所有条目统一落到这个兜底分组。
+OTHER_GROUP = "其他"
+# 上游组名里这些写法只表示「没有分组」，不能当作独立分组延用。
+UNUSABLE_GROUPS = frozenset({
+    "", UNGROUPED, "未分组频道", "未分类", "未匹配", "未匹配频道",
+    "未知", "未知分组", "默认", "默认分组", "其他", "其它", "其他频道",
+    "无", "none", "null", "unknown", "-", "—",
+})
 
 # 频道名里若混入这些片段，说明这一行是脏数据（属性串误入名称位），整条丢弃
 DIRTY_NAME_MARKERS = (

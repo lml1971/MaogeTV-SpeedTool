@@ -22,7 +22,7 @@ import webbrowser
 import zipfile
 
 APP_NAME = "茂哥TV 直播源测速工具"
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 WELCOME_TEXT = "欢迎使用茂哥影视"
 WELCOME_URL = ("https://wj.lmlcyp.ccwu.cc/"
                "?p=%E8%8C%82%E5%93%A5%E5%BD%B1%E8%A7%86%2F")

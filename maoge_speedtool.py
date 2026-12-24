@@ -263,6 +263,19 @@ def user_data_dir() -> Path:
     return path
 
 
+def cleanup_old_exe():
+    """启动时清掉在线更新替换下来的旧 EXE，失败不影响使用。"""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    for old in Path(sys.executable).parent.glob("MaogeTV-SpeedTool*.old.exe"):
+        for _ in range(3):
+            try:
+                old.unlink()
+                break
+            except OSError:
+                time.sleep(0.5)
+
+
 def list_source_files(input_dir: str, output_dir: str = ""):
     """递归列出源文件；输出目录位于输入目录内时排除其产物。"""
     root = Path(input_dir).expanduser()
@@ -1053,20 +1066,31 @@ class DesktopApp:
                                 "当前为开发/非 Windows 环境，请手动替换运行。")
             return
         exe = Path(sys.executable)
-        script = (
-            "@echo off\r\n"
-            "ping -n 4 127.0.0.1 >nul\r\n"
-            f'move /y "{self.update_path}" "{exe}"\r\n'
-            f'start "" "{exe}"\r\n'
-            'del "%~f0"\r\n'
-        )
-        bat = Path(tempfile.gettempdir()) / "maoge_speedtool_update.bat"
+        # Windows 允许给运行中的 EXE 改名：先把旧版让出文件名，再把新版放到
+        # 原位置。这样不依赖“等进程退出再 move”，也不会静默失败后照常启动旧版。
+        staged = exe.with_name(exe.stem + ".old.exe")
+        self.save_saved()
         try:
-            bat.write_text(script, encoding="gbk", errors="replace")
-        except OSError:
-            bat.write_text(script, encoding="utf-8")
-        subprocess.Popen(["cmd", "/c", str(bat)],
-                         creationflags=0x08000000, close_fds=True)
+            if staged.exists():
+                staged.unlink()
+            exe.rename(staged)
+            try:
+                shutil.move(str(self.update_path), str(exe))
+            except OSError:
+                os.replace(staged, exe)
+                raise
+        except OSError as exc:
+            messagebox.showerror(
+                "安装失败",
+                f"替换程序文件失败：{exc}\n\n"
+                "请把工具放到有写入权限的目录后重试，"
+                f"或手动用新版本替换：\n{self.update_path}")
+            return
+        try:
+            subprocess.Popen([str(exe)], close_fds=True)
+        except OSError as exc:
+            messagebox.showerror("启动失败",
+                                 f"新版本已安装，但启动失败：{exc}\n\n请手动打开：\n{exe}")
         self.on_close()
 
     def browse_input(self):
@@ -1412,6 +1436,7 @@ class DesktopApp:
 
 def main():
     configure_output()
+    cleanup_old_exe()
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--worker", metavar="CONFIG", help="按 JSON 配置执行处理（图形界面内部使用）")
     parser.add_argument("--self-test", action="store_true", help="运行无网络冒烟测试")

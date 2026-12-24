@@ -31,8 +31,8 @@ WORKERS = int(os.environ.get("VALIDATE_WORKERS", "32"))
 # 同一 host 的并发上限：一个 IP 上常挂几十条源，线程池会同时打满把
 # 本来可播的线路挤成连接失败，造成误删。按 host 限流即可避免。
 HOST_CONCURRENCY = max(1, int(os.environ.get("VALIDATE_HOST_CONCURRENCY", "3")))
-MAX_ITEMS = int(os.environ.get("VALIDATE_MAX_ITEMS", "3000"))
-BUDGET_SEC = float(os.environ.get("VALIDATE_BUDGET_SEC", "300"))
+MAX_ITEMS = int(os.environ.get("VALIDATE_MAX_ITEMS", "-1"))
+BUDGET_SEC = float(os.environ.get("VALIDATE_BUDGET_SEC", "3600"))
 CACHE_FILE = os.environ.get("VALIDATE_CACHE", "validate_cache.json")
 TTL_SEC = float(os.environ.get("VALIDATE_CACHE_TTL", str(6 * 3600)))
 FAIL_TTL_SEC = float(os.environ.get("VALIDATE_FAIL_TTL", "900"))

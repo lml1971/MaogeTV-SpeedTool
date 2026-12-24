@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """normalize_tv.py —— tv.txt / tv.m3u 最终归一、分组、去重与排序。
 
-非置顶条目先做 canonical 归一，再交给 output.build_groups 统一处理：
-无法分组的条目舍弃、按 URL 全局去重、同频道按缓存速度排序。茂哥TV 只认
-mgou_tv.txt，保留人工顺序；文件缺失时才回退到当前 tv.txt 的置顶条目。
+所有条目先做 canonical 归一，再交给 output.build_groups 统一处理：
+能语义归类的进标准组，认不出的沿用上游组名，上游也没有可用分组的归入
+「其他」；按 URL 全局去重、同频道按缓存速度排序，不设置置顶分组。
 """
 import os
 import sys
@@ -14,17 +14,15 @@ from output import write_txt, write_m3u, build_groups, CANONICAL_GROUPS
 from speed_test_lite import cached_results
 from probe_resolution import cached_heights
 from grouping_common import (
-    VALID_SCHEMES, DIRTY_NAME_MARKERS, MGOU_GROUP, UNGROUPED,
-    is_genre_line, clean_group_name, parse_txt_groups,
+    VALID_SCHEMES, DIRTY_NAME_MARKERS, UNGROUPED,
+    is_genre_line, clean_group_name,
 )
 
 OUTPUT = "tv.txt"
-MGOU_FILE = "mgou_tv.txt"
-KEEP_ORDER_GROUPS = (MGOU_GROUP,)
 
 
 def _parse_normalized(path: str):
-    """解析 tv.txt，返回 (扁平条目, 结构脏行数)；非置顶频道名先归一。"""
+    """解析 tv.txt，返回 (扁平条目, 结构脏行数)；所有频道名先归一。"""
     items = []
     dropped = 0
     current = UNGROUPED
@@ -47,20 +45,18 @@ def _parse_normalized(path: str):
         if any(m in name for m in DIRTY_NAME_MARKERS):
             dropped += 1
             continue
-        if current not in KEEP_ORDER_GROUPS:
-            name = canonical_name(name, current)
+        name = canonical_name(name, current)
         items.append((current, name, url))
     return items, dropped
 
 
 def _fold_clarity_labels(items):
     """带清晰度标签的频道若已有同名裸频道，则折回裸名。"""
-    bare = {nm for g, nm, _ in items
-            if g not in KEEP_ORDER_GROUPS and not split_clarity(nm)[1]}
+    bare = {nm for _g, nm, _ in items if not split_clarity(nm)[1]}
     folded = 0
     out = []
     for g, nm, url in items:
-        if g not in KEEP_ORDER_GROUPS and split_clarity(nm)[1]:
+        if split_clarity(nm)[1]:
             base = canonical_name(nm, g)
             if base in bare and base != nm:
                 folded += 1
@@ -69,29 +65,13 @@ def _fold_clarity_labels(items):
     return out, folded
 
 
-def _load_mgou_items(fallback):
-    """置顶区以 mgou_tv.txt 为准；读取失败才使用 tv.txt 中的原顺序。"""
-    configured = []
-    try:
-        if os.path.exists(MGOU_FILE):
-            with open(MGOU_FILE, encoding="utf-8", errors="ignore") as f:
-                configured = [(nm, url) for g, nm, url in parse_txt_groups(f.read())
-                              if g == MGOU_GROUP]
-    except OSError:
-        configured = []
-    return configured or fallback
-
-
 def build(path: str = OUTPUT):
     if not os.path.exists(path):
         print(f"[FATAL] 未找到 {path}，请先运行 aggregate.py", file=sys.stderr)
         sys.exit(1)
 
     items, dropped = _parse_normalized(path)
-    fallback_mgou = [(nm, url) for g, nm, url in items if g == MGOU_GROUP]
-    other = [(g, nm, url) for g, nm, url in items if g != MGOU_GROUP]
-    other, folded = _fold_clarity_labels(other)
-    mgou_items = _load_mgou_items(fallback_mgou)
+    other, folded = _fold_clarity_labels(items)
 
     try:
         speed_results = cached_results([(nm, url) for _, nm, url in other])
@@ -106,9 +86,8 @@ def build(path: str = OUTPUT):
     forced_groups = {url: g for g, _nm, url in other if g not in CANONICAL_GROUPS}
 
     # 不在此处提前去重：build_groups 必须先归类，再按 URL 全局去重。
-    groups = build_groups(other, mgou_items=mgou_items,
-                          speed_results=speed_results, sort=True, heights=heights,
-                          forced_groups=forced_groups)
+    groups = build_groups(other, speed_results=speed_results, sort=True,
+                          heights=heights, forced_groups=forced_groups)
     if folded:
         print(f"[FIX] 清晰度标签折叠 {folded} 条（与同名裸频道合并）")
     return groups, dropped

@@ -3,14 +3,15 @@
 """local_tv.py —— 解析仓库根目录 local_tv.txt（本地实测节目）。
 
 支持两种写法：
-    1. 不分组：直接一行一个「频道名,地址」，全部归入「未分组频道」；
+    1. 不分组：直接一行一个「频道名,地址」，全部归入「其他」；
     2. 分组：先写「分组名,#genre#」作组头，再写「频道名,地址」。
 
 分组规则（按约定）：
     · 组头是标准分组（央视频道 / 卫视频道 / …，即模板里有规则）→ 条目照常
       参与语义重新分组，最终回到它该在的标准组；
-    · 组头不在模板规则里（含「未分组」「未分组频道」）→ 原样保留这个分组，
-      整组输出在标准分组之后，不再重分类。
+    · 组头不在模板规则里 → 原样保留这个分组（沿用上游分组），整组输出在
+      标准分组之后，不再重分类；
+    · 未分组 / 未分组频道等没有可用组名的条目 → 统一归入「其他」。
 
 另外：本地节目只参与分组，不参与内容校验、抓流、清晰度门槛或测速。
 """
@@ -19,12 +20,13 @@ import os
 import settings
 from canonical import canonical_name
 from grouping_common import (
-    UNGROUPED, VALID_SCHEMES, looks_like_m3u, parse_txt_groups, parse_m3u_groups,
+    OTHER_GROUP, VALID_SCHEMES,
+    looks_like_m3u, parse_txt_groups, parse_m3u_groups,
 )
-from output import CANONICAL_GROUPS, classify_channel
+from output import CANONICAL_GROUPS, classify_channel, clean_upstream_group
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-UNGROUPED_CHANNEL = "未分组频道"   # 不分组 / 无规则且无法归类的本地节目统一落这里
+UNGROUPED_CHANNEL = OTHER_GROUP   # 不分组 / 无可用组名的本地节目统一落「其他」
 
 
 def path() -> str:
@@ -67,8 +69,9 @@ def load():
             items.append((g, nm, u))        # 模板里有规则 → 交给重新分组
             regroup += 1
             continue
-        group = UNGROUPED_CHANNEL if (g == UNGROUPED or g in CANONICAL_GROUPS) else g
-        items.append((group, nm, u))        # 模板里没有规则 → 原样保留分组
+        # 语义未命中时同样先延用上游组名；未分组等占位组名才归入「其他」。
+        group = clean_upstream_group(g) or UNGROUPED_CHANNEL
+        items.append((group, nm, u))
         forced[u] = group
         kept += 1
 

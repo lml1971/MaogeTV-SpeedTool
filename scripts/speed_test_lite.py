@@ -12,27 +12,33 @@
   2. 排序键交给 rank_lite.rank_key 统一合成：本地源固定在前，网络源只在
      严格筛选通过后按 settings.txt 的 SORT_SPEED 决定是否按首包耗时排序。
 
-  3. 双预算：SPEED_MAX_ITEMS（条数）+ SPEED_BUDGET_SEC（时间），
-     增量落盘缓存，job 被取消也保留已完成部分。
+  3. 默认全量覆盖：不随机抽样；双预算只作安全上限，增量落盘缓存，
+     job 被取消也保留已完成部分。
 
-  4. 崩溃隔离：单条探测吞掉所有异常，返回失败结果而不抛出；
+  4. 借鉴成熟 IPTV 校验工具的做法：同一 host 限制并发，避免把单台
+     服务器打满造成误判；瞬时网络失败重试一次，降低抖动误伤。
+
+  5. 崩溃隔离：单条探测吞掉所有异常，返回失败结果而不抛出；
      线程池不阻塞等待（shutdown(wait=False)）。
 
 环境变量（默认值见下）：
-    SPEED_TIMEOUT     单条探测上限（秒）        默认 2
-    SPEED_WORKERS     并发线程数                默认 32
-    SPEED_MAX_ITEMS   单轮最多探测条数          默认 2000（-1 不限）
-    SPEED_BUDGET_SEC  单轮总耗时上限（秒）      默认 240
-    SPEED_READ_BYTES  首包读取字节数（TTFB）    默认 1
-    SPEED_CACHE       缓存文件路径              默认 speed_cache.json
-    SPEED_CACHE_TTL   缓存有效期（秒）          默认 3 天
+    SPEED_TIMEOUT          单条探测上限（秒）        默认 2
+    SPEED_WORKERS          并发线程数                默认 32
+    SPEED_HOST_CONCURRENCY 同一 host 并发上限        默认 4
+    SPEED_MAX_ITEMS        单轮最多探测条数          默认 -1（不限）
+    SPEED_BUDGET_SEC       单轮总耗时上限（秒）      默认 3600
+    SPEED_READ_BYTES       首包读取字节数（TTFB）    默认 1
+    SPEED_CACHE            缓存文件路径              默认 speed_cache.json
+    SPEED_CACHE_TTL        缓存有效期（秒）          默认 3 天
 """
 import os
 import json
 import time
 import random
+import threading
 import urllib.request
 import urllib.error
+import urllib.parse
 
 import settings  # noqa: F401  先应用 settings.txt，再读下面的 SPEED_* 常量
 from bounded_pool import run_bounded
@@ -40,8 +46,10 @@ from bounded_pool import run_bounded
 TIMEOUT = float(os.environ.get("SPEED_TIMEOUT", "2"))
 CACHE_FILE = os.environ.get("SPEED_CACHE", "speed_cache.json")
 WORKERS = int(os.environ.get("SPEED_WORKERS", "32"))
-MAX_ITEMS = int(os.environ.get("SPEED_MAX_ITEMS", "2000"))
-BUDGET_SEC = float(os.environ.get("SPEED_BUDGET_SEC", "240"))
+MAX_ITEMS = int(os.environ.get("SPEED_MAX_ITEMS", "-1"))
+BUDGET_SEC = float(os.environ.get("SPEED_BUDGET_SEC", "3600"))
+# 同一 host 常挂几十条源，全并发会把好源挤成超时；按 host 限流减少误判。
+HOST_CONCURRENCY = max(1, int(os.environ.get("SPEED_HOST_CONCURRENCY", "4")))
 SAVE_EVERY = int(os.environ.get("SPEED_SAVE_EVERY", "200"))
 TTL_SEC = float(os.environ.get("SPEED_CACHE_TTL", str(3 * 24 * 3600)))
 READ_BYTES = max(1, int(os.environ.get("SPEED_READ_BYTES", "1")))
@@ -128,14 +136,32 @@ def _probe_once(url: str, method: str = "GET"):
             "ts": time.time(), "v": CACHE_VERSION}
 
 
+_HOST_SEMS = {}
+_HOST_SEMS_LOCK = threading.Lock()
+
+
+def _host_semaphore(url: str):
+    """同一 host 共享一个信号量，避免测速并发把单台服务器打满。"""
+    host = urllib.parse.urlsplit(url).netloc or "-"
+    with _HOST_SEMS_LOCK:
+        return _HOST_SEMS.setdefault(host, threading.Semaphore(HOST_CONCURRENCY))
+
+
 def _probe(url: str) -> dict:
-    """GET 首包测速；空包、读取异常、HTTP 错误及超时均为失败。"""
-    try:
-        data = _probe_once(url)
-        if data is not None:
-            return data
-    except Exception:
-        pass
+    """GET 首包测速；空包、读取异常、HTTP 错误及超时均为失败。
+
+    只有无响应的瞬时网络失败才重试一次；404/403 等确定性 HTTP 结果不重试。
+    """
+    with _host_semaphore(url):
+        for attempt in range(2):
+            try:
+                data = _probe_once(url)
+                if data is not None:
+                    return data
+            except Exception:
+                pass
+            if attempt == 0:
+                time.sleep(0.2)
     return {"response_time": None, "ok": False, "status": None,
             "reason": "network", "ts": time.time(), "v": CACHE_VERSION}
 

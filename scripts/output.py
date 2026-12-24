@@ -2,13 +2,13 @@
 # -*- coding: utf-8 -*-
 """output.py —— 语义分组、URL 去重、速度排序与双格式写出。
 
-分组只走 classify_channel()：先识别频道名的强特征，再使用可识别的上游组名；
-两者都无法判断时返回 None，由 build_groups() 直接舍弃，不再产出
-「未分组」「其他」或任意上游组名。所有来源的同一频道合并到同一标准组。
+分组统一走 resolve_group()：先按频道名强特征归入标准组；认不出的沿用
+上游组名；上游组名为空、未分组或占位写法时统一归入「其他」。不再因
+无法归类丢弃任何条目，也没有置顶分组。
 
-build_groups() 是产物组装的唯一入口：归类后按 URL 全局去重（置顶区优先），
-组内先按频道名排列，同一频道的多条线路再按首包速度排列。组间顺序由
-GROUP_ORDER 固定，tv.txt 与 tv.m3u 始终使用同一份分组结果。
+build_groups() 是产物组装的唯一入口：归类后按 URL 全局去重，组内先按
+频道名排列，同一频道的多条线路再按首包速度排列。组间顺序为标准组 →
+上游组 → 其他，tv.txt 与 tv.m3u 始终使用同一份分组结果。
 
 tv.m3u 在表头挂 EPG 节目单地址，并可写 tvg-id / tvg-logo；图标地址来自
 myTVlogo 图库，按随仓库维护的 logo_index.txt 离线匹配，不发网络请求。
@@ -21,10 +21,10 @@ from collections import OrderedDict
 
 from canonical import canonical_name, is_known_alias
 from rank_lite import rank_key, local_entries
+from grouping_common import OTHER_GROUP, UNUSABLE_GROUPS
 
 M3U_HEAD = "#EXTM3U"
 CENTRAL_GROUP = "央视频道"
-_MGOU_GROUP = "茂哥TV"
 _CENTRAL_RE = re.compile(r"^(CCTV|央视|CGTN|CETV|CHC|中国教育)", re.I)
 
 # 唯一允许出现在产物中的普通分组；顺序就是最终展示顺序。
@@ -38,6 +38,7 @@ CANONICAL_GROUPS = frozenset(GROUP_ORDER)
 _GROUP_RANK = {name: i for i, name in enumerate(GROUP_ORDER, 1)}
 _CHANNEL_GROUP_FILE = os.path.join(os.path.dirname(__file__), "..", "channel_groups.txt")
 _WS_ANY_RE = re.compile(r"\s+")
+_UNUSABLE_GROUP_KEYS = frozenset(g.casefold() for g in UNUSABLE_GROUPS)
 
 
 def _squash_key(name: str) -> str:
@@ -226,14 +227,34 @@ def channel_sort_key(name: str):
     return (1, 0, 0, (name or "").lower())
 
 
-def build_groups(items, mgou_items=None, speed_results=None, sort=True, heights=None,
-                 forced_groups=None):
-    """把扁平 [(组名, 频道名, 地址), ...] 组装成唯一、有序的标准分组。
+def clean_upstream_group(group: str):
+    """清洗上游组名；空名、未分组或占位写法返回 None（不可延用）。"""
+    g = _WS_ANY_RE.sub(" ", group or "").strip()
+    g = g.replace(",", "，").replace("\r", " ").replace("\n", " ").strip()
+    if not g or g.casefold() in _UNUSABLE_GROUP_KEYS:
+        return None
+    return g
 
-    归类先于去重：无法归类的条目直接舍弃，不能占用 URL；之后按完整 URL
-    全局去重，茂哥TV 置顶区优先，普通条目中同 URL 始终保留本地版本，其余
-    保留首次出现的可归类条目。不同 URL 即使属于同一频道也全部保留，并按
-    rank_lite.rank_key 排序（本地节目优先 → 实测清晰度 → 首包耗时）。
+
+def resolve_group(name: str, upstream_group: str):
+    """返回 (目标分组, 归类方式)：semantic / upstream / other，永不丢弃。"""
+    target = classify_channel(name, upstream_group)
+    if target:
+        return target, "semantic"
+    upstream = clean_upstream_group(upstream_group)
+    if upstream:
+        return upstream, "upstream"
+    return OTHER_GROUP, "other"
+
+
+def build_groups(items, speed_results=None, sort=True, heights=None,
+                 forced_groups=None):
+    """把扁平 [(组名, 频道名, 地址), ...] 组装成唯一、有序的分组。
+
+    先按 URL 全局去重，再逐条归类：能语义识别的进标准组，认不出的沿用
+    上游组名，上游组名也不可用时归入「其他」；没有任何条目因分组被丢弃。
+    同 URL 始终优先保留本地版本。不同 URL 即使属于同一频道也全部保留，
+    并按 rank_lite.rank_key 排序（本地节目优先 → 实测清晰度 → 首包耗时）。
     调用方负责提前 canonical 归一频道名。
 
     forced_groups: {url: 组名} —— 本地节目里「模板中没有规则」的分组，
@@ -245,16 +266,7 @@ def build_groups(items, mgou_items=None, speed_results=None, sort=True, heights=
     seen_urls = set()
     duplicate_count = 0
 
-    pinned = []
-    for nm, url in mgou_items or []:
-        if url in seen_urls:
-            duplicate_count += 1
-            continue
-        seen_urls.add(url)
-        pinned.append((nm, url))
-
-    # 不依赖调用方的入场顺序：稳定地把本地条目放到同 URL 网络条目前，
-    # 无法归类的本地条目仍不会阻塞后续可归类的网络条目。
+    # 不依赖调用方的入场顺序：稳定地把本地条目放到同 URL 网络条目前。
     items = list(items)
     local_entry_set = local_entries()
     if local_entry_set:
@@ -265,28 +277,35 @@ def build_groups(items, mgou_items=None, speed_results=None, sort=True, heights=
         items = local_items + network_items
 
     buckets = OrderedDict()
-    ungrouped_count = 0
+    upstream_count = 0
+    other_count = 0
+    upstream_group_names = OrderedDict()
     for g, nm, url in items:
         nm = canonical_name(nm, g)
-        target = forced_groups.get(url) or classify_channel(nm, g)
-        if target is None:
-            ungrouped_count += 1
-            continue
         if url in seen_urls:
             duplicate_count += 1
             continue
         seen_urls.add(url)
+        target = forced_groups.get(url)
+        if target is None:
+            target, mode = resolve_group(nm, g)
+            if mode == "upstream":
+                upstream_count += 1
+                upstream_group_names[target] = None
+            elif mode == "other":
+                other_count += 1
         bucket = buckets.setdefault(target, OrderedDict())
         bucket.setdefault(nm, OrderedDict())[url] = None
 
-    if ungrouped_count:
-        print(f"[GROUP] 无法可靠分组，舍弃 {ungrouped_count} 条")
+    if upstream_count:
+        print(f"[GROUP] 语义未命中，沿用上游分组 {upstream_count} 条"
+              f"（{len(upstream_group_names)} 个上游组）")
+    if other_count:
+        print(f"[GROUP] 上游组名也不可用，归入「{OTHER_GROUP}」{other_count} 条")
     if duplicate_count:
         print(f"[DEDUP] 按 URL 全局去重 {duplicate_count} 条")
 
     groups = []
-    if pinned:
-        groups.append((_MGOU_GROUP, pinned))
     for g, by_name in buckets.items():
         flat = [(nm, url) for nm, urls in by_name.items() for url in urls]
         if sort:
@@ -294,7 +313,7 @@ def build_groups(items, mgou_items=None, speed_results=None, sort=True, heights=
                 channel_sort_key(nu[0]),
                 rank_key(nu[1], speed_results, heights)))
         groups.append((g, flat))
-    return order_groups(groups, pin_first=(_MGOU_GROUP,))
+    return order_groups(groups)
 
 
 # ==================== 语义分组 ====================
@@ -374,10 +393,11 @@ def _region_from_name(name: str):
 
 
 def classify_channel(name: str, current_group: str):
-    """只接受上传目录或别名表可确认的正规频道，其余一律返回 None。
+    """能可靠识别时返回标准组名，否则返回 None，由 resolve_group 兜底。
 
+    返回 None 不代表丢弃：build_groups 会继续沿用上游组名或归入「其他」。
     内容频道必须命中 channel_groups.txt；电视台可再由别名表配合央视、
-    港澳台、卫视或地名前缀识别。上游组名不再为任意节目提供入组资格。
+    港澳台、卫视或地名前缀识别。
 
     港澳台判定先于「卫视」，避免凤凰卫视这类境外台被抢进卫视频道；
     「卫视」再先于目录，省级卫视即使被模板重复列进地方频道也一律回归
@@ -408,22 +428,15 @@ def classify_channel(name: str, current_group: str):
 
 # ==================== 分组排序 ====================
 def group_tier(name: str) -> int:
-    """标准组按 GROUP_ORDER 排序；非标准组仅用于兼容调用，排在末尾。"""
-    return _GROUP_RANK.get(name, 99)
+    """标准组按 GROUP_ORDER；延用的上游组随后；「其他」固定最后。"""
+    if name == OTHER_GROUP:
+        return 99
+    return _GROUP_RANK.get(name, 90)
 
 
-def order_groups(groups, pin_first=()):
-    """分组按档稳定排序。
-
-    groups: [(组名, [(频道名, 地址), ...]), ...]
-    pin_first 中的组（如「茂哥TV」）钉在最前、组内顺序不变；
-    其余组只调组间顺序，组内条目顺序不动。
-    """
-    pin = tuple(pin_first)
-    pinned = [g for g in groups if g[0] in pin]
-    rest = [g for g in groups if g[0] not in pin]
-    rest.sort(key=lambda g: group_tier(g[0]))  # 同档保持原顺序（sorted 稳定）
-    return pinned + rest
+def order_groups(groups):
+    """只调组间顺序，组内条目顺序不动；同档保持原顺序（sorted 稳定）。"""
+    return sorted(groups, key=lambda g: group_tier(g[0]))
 
 
 def _sanitize(s: str) -> str:

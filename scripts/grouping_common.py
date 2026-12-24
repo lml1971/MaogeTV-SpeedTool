@@ -6,7 +6,7 @@
     · 本模块只管「结构解析 + 公共常量」：把 TVBox「组名,#genre#」文本、
       m3u 文本解析成扁平 [(组名, 频道名, 地址), ...]，以及协议 / 脏名等常量。
     · 分组归类、组内排序、组间排队等「分组语义」统一归 output.py
-      （build_groups / channel_sort_key / classify_channel / order_groups），
+      （build_groups / resolve_group / classify_channel / order_groups 等），
       本模块不重复实现，避免两处口径漂移。
 
     原先 aggregate.parse_m3u_or_txt 的 txt 分支、normalize_tv.build、
@@ -22,7 +22,14 @@ VALID_SCHEMES = ("http://", "https://", "rtp://", "rtsp://", "udp://")
 HTTP_SCHEMES = ("http://", "https://")
 GENRE_SUFFIX = "#genre#"
 UNGROUPED = "未分组"
-MGOU_GROUP = "茂哥TV"
+# 语义归类失败且上游组名不可用时，所有条目统一落到这个兜底分组。
+OTHER_GROUP = "其他"
+# 上游组名里这些写法只表示「没有分组」，不能当作独立分组延用。
+UNUSABLE_GROUPS = frozenset({
+    "", UNGROUPED, "未分组频道", "未分类", "未匹配", "未匹配频道",
+    "未知", "未知分组", "默认", "默认分组", "其他", "其它", "其他频道",
+    "无", "none", "null", "unknown", "-", "—",
+})
 
 # 频道名里若混入这些片段，说明这一行是脏数据（属性串误入名称位），整条丢弃
 DIRTY_NAME_MARKERS = (

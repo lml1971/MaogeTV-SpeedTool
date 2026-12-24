@@ -189,10 +189,34 @@ class AggregationRuleTests(unittest.TestCase):
                          [local, fast, slow])
 
 
+class GroupingFallbackTests(unittest.TestCase):
+    def test_unclassified_source_uses_upstream_group(self):
+        url = "https://x.test/a"
+        with patch.object(output, "local_entries", return_value=set()):
+            groups = output.build_groups([("自建分组", "某某频道", url)], sort=False)
+        self.assertEqual(groups, [("自建分组", [("某某频道", url)])])
+
+    def test_unusable_upstream_group_falls_into_other(self):
+        url = "https://x.test/b"
+        with patch.object(output, "local_entries", return_value=set()):
+            groups = output.build_groups([("未分组", "某某频道", url)], sort=False)
+        self.assertEqual(groups, [("其他", [("某某频道", url)])])
+
+    def test_standard_upstream_other_order_and_no_pinning(self):
+        items = [("未分组", "某某频道", "https://x.test/1"),
+                 ("自建分组", "另一个频道", "https://x.test/2"),
+                 ("茂哥TV", "还有一个频道", "https://x.test/3"),
+                 ("央视频道", "CCTV1", "https://x.test/4")]
+        with patch.object(output, "local_entries", return_value=set()):
+            groups = output.build_groups(items, sort=False)
+        self.assertEqual([g for g, _ in groups],
+                         ["央视频道", "自建分组", "茂哥TV", "其他"])
+        self.assertEqual(sum(len(items) for _, items in groups), 4)
+
+
 class CiAssertionTests(unittest.TestCase):
     def test_network_source_without_speed_result_is_blocked(self):
-        groups = [("茂哥TV", [("置顶", "https://pin.test/live")]),
-                  ("央视频道", [("CCTV-1 综合", "https://bad.test/live")])]
+        groups = [("其他", [("未知频道", "https://bad.test/live")])]
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "tv.txt")
             output.write_txt(groups, path)
@@ -202,12 +226,28 @@ class CiAssertionTests(unittest.TestCase):
                     patch.object(ci_assert, "cached_results", return_value={}), \
                     patch.object(ci_assert, "cached_heights", return_value={}), \
                     patch.object(ci_assert, "local_urls", return_value=set()), \
-                    patch.object(ci_assert, "local_group_names", return_value=set()), \
-                    patch.object(ci_assert, "_load_mgou_names", return_value=["置顶"]), \
                     contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as exited:
                     ci_assert.main()
         self.assertEqual(exited.exception.code, 1)
+
+    def test_upstream_group_is_allowed_when_speed_passes(self):
+        url = "https://ok.test/live"
+        groups = [("自建分组", [("某某频道", url)])]
+        results = {url: {"ok": True, "response_time": 0.2}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tv.txt")
+            output.write_txt(groups, path)
+            output.write_m3u(groups, os.path.join(tmp, "tv.m3u"))
+            with patch.object(sys, "argv", ["ci_assert.py", path]), \
+                    patch.object(ci_assert.settings, "get", return_value="2"), \
+                    patch.object(ci_assert, "cached_results", return_value=results), \
+                    patch.object(ci_assert, "cached_heights", return_value={}), \
+                    patch.object(ci_assert, "local_urls", return_value=set()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as exited:
+                    ci_assert.main()
+        self.assertEqual(exited.exception.code, 0)
 
 
 if __name__ == "__main__":

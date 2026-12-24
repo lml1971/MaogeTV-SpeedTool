@@ -51,7 +51,17 @@ SPEED_TIMEOUT=2
 SPEED_WORKERS=32
 # 单轮最多测多少条；-1 表示不按条数采样，超出时间预算的未测源不会进入产物。
 SPEED_MAX_ITEMS=-1
-# 单轮测速总耗时上限（秒），到点就停，剩余留到下次。
-SPEED_BUDGET_SEC=240
+# 单轮测速总耗时上限（秒）。默认给足时间全量过一遍，到点才停，剩余留到下次。
+SPEED_BUDGET_SEC=3600
 # 首包结果的有效期（秒）。只复用严格首包版本的有效缓存，旧缓存会重新测。
 SPEED_CACHE_TTL=86400
+# 同一 host 的测速并发上限，避免把单台服务器打满造成慢源误判。
+SPEED_HOST_CONCURRENCY=4
+
+# ---------- 8. 全量死链 / 抓流预算（-1 = 不按条数抽样）----------
+VALIDATE_MAX_ITEMS=-1
+VALIDATE_BUDGET_SEC=3600
+PROBE_MAX_ITEMS=-1
+PROBE_BUDGET_SEC=7200
+FIRST_PROBE_MAX_ITEMS=-1
+FIRST_PROBE_BUDGET_SEC=7200

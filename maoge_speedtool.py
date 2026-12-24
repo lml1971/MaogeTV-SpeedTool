@@ -1086,8 +1086,14 @@ class DesktopApp:
                 "请把工具放到有写入权限的目录后重试，"
                 f"或手动用新版本替换：\n{self.update_path}")
             return
+        # PyInstaller 单文件运行时会把自己的解包目录写进 _PYI_* 环境变量；新进程
+        # 若原样继承，会以为自己是旧程序的子进程，继续用旧 exe 解包出来的旧代码，
+        # 表现就是“更新完打开还是旧版”。启动新版本前必须清掉这些变量。
+        child_env = {key: value for key, value in os.environ.items()
+                     if not key.startswith("_PYI_")}
+        child_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         try:
-            subprocess.Popen([str(exe)], close_fds=True)
+            subprocess.Popen([str(exe)], close_fds=True, env=child_env)
         except OSError as exc:
             messagebox.showerror("启动失败",
                                  f"新版本已安装，但启动失败：{exc}\n\n请手动打开：\n{exe}")

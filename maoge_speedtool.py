@@ -943,6 +943,9 @@ class DesktopApp:
         ttk.Label(frame, text=f"当前版本 v{APP_VERSION}  →  最新版本 {info['display']}",
                   style="Sub.TLabel").pack(anchor="w", pady=(4, 8))
         notes = (info.get("notes") or "").strip()
+        # GitHub 自动追加的 Full Changelog 地址不展示
+        notes = re.sub(r"\*{0,2}Full Changelog\*{0,2}:?\s*https?://\S+", "",
+                       notes).strip()
         if notes:
             ttk.Label(frame, text=notes[:400], wraplength=460,
                       justify="left").pack(anchor="w", pady=(0, 8))

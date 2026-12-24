@@ -3,6 +3,8 @@ name: 打包 Windows 单文件测速工具
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - "speedtool-v*"
 
@@ -17,6 +19,52 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: 计算版本号并打标签
+        id: version
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ($env:GITHUB_REF -like "refs/tags/speedtool-v*") {
+            $tag = $env:GITHUB_REF -replace "^refs/tags/", ""
+            Write-Host "标签触发，直接使用 $tag"
+          } else {
+            $source = Get-Content -Raw maoge_speedtool.py
+            if ($source -notmatch 'APP_VERSION\s*=\s*"(\d+\.\d+(?:\.\d+)*)"') {
+              throw "maoge_speedtool.py 里找不到 APP_VERSION"
+            }
+            $current = [version]$matches[1]
+            $latest = $null
+            foreach ($line in (git ls-remote --tags origin "refs/tags/speedtool-v*")) {
+              if (-not $line) { continue }
+              $name = ($line -split "refs/tags/")[1] -replace '\^\{\}$', ''
+              $text = $name -replace '^speedtool-v', ''
+              if ($text -match "^\d+\.\d+(\.\d+)*$") {
+                $candidate = [version]$text
+                if (-not $latest -or $candidate -gt $latest) { $latest = $candidate }
+              }
+            }
+            $base = $current
+            if ($latest -and $latest -gt $current) { $base = $latest }
+            $patch = if ($base.Build -ge 0) { $base.Build } else { 0 }
+            $next = "$($base.Major).$($base.Minor).$($patch + 1)"
+            $source = $source -replace 'APP_VERSION\s*=\s*"\d+\.\d+(?:\.\d+)*"', "APP_VERSION = `"$next`""
+            [System.IO.File]::WriteAllText((Resolve-Path maoge_speedtool.py), $source)
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add maoge_speedtool.py
+            git commit -m "chore: 发版 v$next"
+            if ($LASTEXITCODE -ne 0) { throw "提交 APP_VERSION 失败" }
+            git tag "speedtool-v$next"
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { throw "推送版本号提交失败" }
+            git push origin "speedtool-v$next"
+            if ($LASTEXITCODE -ne 0) { throw "推送标签失败" }
+            $tag = "speedtool-v$next"
+            Write-Host "自动发版 $tag（上一版 APP_VERSION=$current）"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$($tag -replace '^speedtool-v', '')" >> $env:GITHUB_OUTPUT
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -52,11 +100,11 @@ jobs:
           path: dist/MaogeTV-SpeedTool.exe
           if-no-files-found: error
 
-      - name: Publish release on version tag
-        if: startsWith(github.ref, 'refs/tags/speedtool-v')
+      - name: Publish release
         uses: softprops/action-gh-release@v3
         with:
-          name: 茂哥TV 测速工具 ${{ github.ref_name }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: 茂哥TV 测速工具 v${{ steps.version.outputs.version }}
           body: |
             Windows x64 单文件版，无需安装 Python；只发布 `MaogeTV-SpeedTool.exe`，不打包 ZIP。
 
@@ -74,12 +122,11 @@ jobs:
           generate_release_notes: true
 
       - name: Keep only the latest release
-        if: startsWith(github.ref, 'refs/tags/speedtool-v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $current = "${{ github.ref_name }}"
+          $current = "${{ steps.version.outputs.tag }}"
           $tags = gh release list --limit 100 --json tagName --jq '.[].tagName'
           foreach ($tag in $tags) {
             if ($tag -like 'speedtool-v*' -and $tag -ne $current) {

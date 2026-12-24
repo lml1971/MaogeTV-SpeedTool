@@ -44,7 +44,7 @@ pyinstaller --noconfirm --clean MaogeTV-SpeedTool.spec
 # 产物：dist/MaogeTV-SpeedTool.exe
 ```
 
-GitHub Actions（`.github/workflows/build-speedtool.yml`）在推送 `speedtool-v*` 标签时自动打包，**每次只保留最新一版发布**，旧 release / tag 自动删除。
+GitHub Actions（`.github/workflows/build-speedtool.yml`）在合并/推送到 `main` 时自动把 `APP_VERSION` 递增一个补丁号、提交并打 `speedtool-v*` 标签，然后打包发布；手动推送 `speedtool-v*` 标签同样可以触发。**每次只保留最新一版发布**，旧 release / tag 自动删除。
 
 ## 目录结构
 

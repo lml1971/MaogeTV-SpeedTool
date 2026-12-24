@@ -314,14 +314,14 @@ def default_options():
         "lag_max_sec": 2.0,
         "speed_timeout": 3.0,
         "speed_workers": 8,
-        "speed_budget_sec": 1800,
+        "speed_budget_sec": 3600,
         "speed_max_items": -1,
         "validate_timeout": 5.0,
         "validate_workers": 8,
-        "validate_budget_sec": 300,
+        "validate_budget_sec": 3600,
         "probe_timeout": 8.0,
         "probe_workers": 2,
-        "probe_budget_sec": 900,
+        "probe_budget_sec": 7200,
         "clear_cache": False,
         "open_output": True,
         "ffprobe_path": "",
@@ -348,15 +348,14 @@ SORT_HEIGHT={flag('sort_height')}
 FIRST_SOURCE_PROBE={flag('first_source_probe')}
 # 首包超过该秒数或测速失败的 HTTP 源剔除；0=关闭卡顿剔除
 LAG_MAX_SEC={float(lag)}
-# 桌面工具把所有输入目录文件视作待测源，不额外套用 local_tv.txt 特权
-LOCAL_TV=__none__.txt
-LOCAL_FIRST=0
-# 测速参数
+# 测速参数（TXT 文件与远程源统一处理，无本地节目豁免）
 SPEED_TIMEOUT={float(cfg['speed_timeout'])}
 SPEED_WORKERS={int(cfg['speed_workers'])}
 SPEED_MAX_ITEMS={int(cfg['speed_max_items'])}
 SPEED_BUDGET_SEC={int(cfg['speed_budget_sec'])}
 SPEED_CACHE_TTL=86400
+# 同一 host 限流，避免测速并发把单台服务器打满
+SPEED_HOST_CONCURRENCY=4
 # 内容校验参数
 VALIDATE_TIMEOUT={float(cfg['validate_timeout'])}
 VALIDATE_WORKERS={int(cfg['validate_workers'])}
@@ -368,6 +367,7 @@ PROBE_WORKERS={int(cfg['probe_workers'])}
 PROBE_MAX_ITEMS=-1
 PROBE_BUDGET_SEC={int(cfg['probe_budget_sec'])}
 FIRST_PROBE_MAX_ITEMS=-1
+FIRST_PROBE_BUDGET_SEC=7200
 """
 
 
@@ -563,7 +563,9 @@ def self_test():
         source_dir.mkdir()
         (source_dir / "test.txt").write_text(
             "央视频道,#genre#\nCCTV-1 综合,rtp://239.1.1.1:1000\n"
-            "卫视频道,#genre#\n湖南卫视,rtp://239.1.2.1:1000\n",
+            "卫视频道,#genre#\n湖南卫视,rtp://239.1.2.1:1000\n"
+            "自建分组,#genre#\n某某频道,rtp://239.1.3.1:1000\n"
+            "未分组,#genre#\n另一个频道,rtp://239.1.4.1:1000\n",
             encoding="utf-8",
         )
         cfg = default_options()
@@ -578,8 +580,10 @@ def self_test():
         try:
             result = run_pipeline(cfg)
             txt = (output_dir / "TV.txt").read_text(encoding="utf-8")
-            assert result == {"groups": 2, "total": 2}, result
+            assert result == {"groups": 4, "total": 4}, result
             assert "CCTV-1 综合,rtp://239.1.1.1:1000" in txt
+            assert "自建分组,#genre#\n某某频道,rtp://239.1.3.1:1000" in txt
+            assert "其他,#genre#\n另一个频道,rtp://239.1.4.1:1000" in txt
             assert (output_dir / "TV.m3u").is_file()
             assert (output_dir / "settings.txt").is_file()
             print("SELF-TEST PASSED", flush=True)

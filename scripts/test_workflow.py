@@ -81,21 +81,21 @@ class SpeedTestTests(unittest.TestCase):
 
 
 class AggregationRuleTests(unittest.TestCase):
-    def test_local_is_untested_and_network_is_strictly_filtered(self):
-        shared = "https://local.test/shared"
+    def test_all_sources_are_validated_and_strictly_filtered(self):
+        custom = "https://net.test/custom"
         good = "https://net.test/good"
         slow = "https://net.test/slow"
         dead = "https://net.test/dead"
         untested = "https://net.test/untested"
         items = [
-            ("我的本地", "本地收藏(1080p)", shared),
-            ("央视频道", "CCTV1(1080p)", shared),
+            ("自建分组", "某某频道(1080p)", custom),
             ("央视频道", "CCTV1(1080p)", good),
             ("央视频道", "CCTV1(1080p)", slow),
             ("央视频道", "CCTV1(1080p)", dead),
             ("央视频道", "CCTV1(1080p)", untested),
         ]
         speed_results = {
+            custom: {"ok": True, "response_time": 0.3},
             good: {"ok": True, "response_time": 0.2},
             slow: {"ok": True, "response_time": 3.0},
             dead: {"ok": False, "response_time": None},
@@ -114,15 +114,10 @@ class AggregationRuleTests(unittest.TestCase):
                                         "FIRST_SOURCE_PROBE": "0"}), \
                 patch.object(aggregate, "DELETE_MODE", "strict"), \
                 patch.object(aggregate, "MIN_HEIGHT", 1080), \
-                patch.object(aggregate, "_LOCAL_URLS", {shared}), \
-                patch.object(aggregate, "_LOCAL_FORCED_GROUPS", {shared: "我的本地"}), \
                 patch.object(aggregate, "validate_urls", side_effect=validate) as validated, \
                 patch.object(aggregate, "probe_batch", side_effect=probe) as probed, \
                 patch.object(aggregate, "lite_speed_test", return_value=speed_results) as speeded, \
                 patch.object(aggregate, "cached_heights", return_value={}), \
-                patch.object(output, "local_entries", return_value={("本地收藏", shared)}), \
-                patch.object(rank_lite, "local_urls", return_value={shared}), \
-                patch.object(rank_lite, "LOCAL_FIRST", True), \
                 patch.object(rank_lite, "SORT_SPEED", True), \
                 patch.object(rank_lite, "SORT_HEIGHT", False):
             dst = os.path.join(tmp, "tv.txt")
@@ -131,68 +126,82 @@ class AggregationRuleTests(unittest.TestCase):
                 actual = parse_txt_groups(f.read())
 
         by_url = {url: (group, name) for group, name, url in actual}
-        self.assertEqual(set(by_url), {shared, good})
-        self.assertEqual(by_url[shared], ("我的本地", "本地收藏"))
+        self.assertEqual(set(by_url), {custom, good})
+        self.assertEqual(by_url[custom], ("自建分组", "某某频道"))
         self.assertEqual(by_url[good], ("央视频道", "CCTV-1 综合"))
+        expected_urls = {custom, good, slow, dead, untested}
         for mock in (validated, probed, speeded):
             tested_urls = {url for _, url in mock.call_args.args[0]}
-            self.assertNotIn(shared, tested_urls)
-        self.assertEqual({url for _, url in speeded.call_args.args[0]},
-                         {good, slow, dead, untested})
+            self.assertEqual(tested_urls, expected_urls)
 
-    def test_no_speed_results_keeps_only_local(self):
-        local = "https://local.test/keep"
-        remote = "https://net.test/drop"
+    def test_no_speed_results_drops_all_sources(self):
+        first = "https://net.test/first"
+        second = "https://net.test/second"
         multicast = "udp://239.0.0.1:1234"
-        items = [("央视频道", "CCTV1", local),
-                 ("央视频道", "CCTV1", remote),
+        items = [("央视频道", "CCTV1", first),
+                 ("央视频道", "CCTV1", second),
                  ("央视频道", "CCTV1", multicast)]
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict(os.environ, {"EARLY_WRITE": "false", "DISABLE_VALIDATE": "1",
                                         "DISABLE_PROBE": "1", "DISABLE_SPEED": "0",
                                         "FIRST_SOURCE_PROBE": "0"}), \
                 patch.object(aggregate, "MIN_HEIGHT", 0), \
-                patch.object(aggregate, "_LOCAL_URLS", {local}), \
-                patch.object(aggregate, "_LOCAL_FORCED_GROUPS", {}), \
                 patch.object(aggregate, "lite_speed_test", return_value={}) as speeded, \
-                patch.object(aggregate, "cached_heights", return_value={}), \
-                patch.object(output, "local_entries", return_value={("CCTV-1 综合", local)}), \
-                patch.object(rank_lite, "local_urls", return_value={local}):
+                patch.object(aggregate, "cached_heights", return_value={}):
             dst = os.path.join(tmp, "tv.txt")
             aggregate.regroup_and_write(items, dst)
             with open(dst, encoding="utf-8") as f:
                 actual = parse_txt_groups(f.read())
-        self.assertEqual([(name, url) for _, name, url in actual], [("CCTV-1 综合", local)])
-        self.assertNotIn(local, {url for _, url in speeded.call_args.args[0]})
+        self.assertEqual(actual, [])
+        self.assertEqual({url for _, url in speeded.call_args.args[0]},
+                         {first, second, multicast})
 
-    def test_duplicate_url_keeps_local_even_when_network_comes_first(self):
+    def test_duplicate_url_keeps_first_entry(self):
         url = "https://shared.test/live"
-        items = [("央视频道", "CCTV1", url), ("我的本地", "本地收藏", url)]
-        with patch.object(output, "local_entries", return_value={("本地收藏", url)}):
-            groups = output.build_groups(items, sort=False, forced_groups={url: "我的本地"})
-        self.assertEqual(groups, [("我的本地", [("本地收藏", url)])])
+        items = [("央视频道", "CCTV1", url), ("自建分组", "某某频道", url)]
+        groups = output.build_groups(items, sort=False)
+        self.assertEqual(groups, [("央视频道", [("CCTV-1 综合", url)])])
 
-    def test_passed_network_sources_sort_after_local_by_speed(self):
-        local = "https://local.test/live"
+    def test_network_sources_sort_by_speed(self):
+        middle = "https://net.test/middle"
         slow = "https://net.test/slow"
         fast = "https://net.test/fast"
-        items = [("央视频道", "CCTV1", url) for url in (local, slow, fast)]
-        results = {slow: {"ok": True, "response_time": 0.8},
+        items = [("央视频道", "CCTV1", url) for url in (middle, slow, fast)]
+        results = {middle: {"ok": True, "response_time": 0.5},
+                   slow: {"ok": True, "response_time": 0.8},
                    fast: {"ok": True, "response_time": 0.1}}
-        with patch.object(output, "local_entries", return_value={("CCTV-1 综合", local)}), \
-                patch.object(rank_lite, "local_urls", return_value={local}), \
-                patch.object(rank_lite, "LOCAL_FIRST", True), \
-                patch.object(rank_lite, "SORT_SPEED", True), \
+        with patch.object(rank_lite, "SORT_SPEED", True), \
                 patch.object(rank_lite, "SORT_HEIGHT", False):
             groups = output.build_groups(items, speed_results=results)
         self.assertEqual([url for _, items in groups for _, url in items],
-                         [local, fast, slow])
+                         [fast, middle, slow])
+
+
+class GroupingFallbackTests(unittest.TestCase):
+    def test_unclassified_source_uses_upstream_group(self):
+        url = "https://x.test/a"
+        groups = output.build_groups([("自建分组", "某某频道", url)], sort=False)
+        self.assertEqual(groups, [("自建分组", [("某某频道", url)])])
+
+    def test_unusable_upstream_group_falls_into_other(self):
+        url = "https://x.test/b"
+        groups = output.build_groups([("未分组", "某某频道", url)], sort=False)
+        self.assertEqual(groups, [("其他", [("某某频道", url)])])
+
+    def test_standard_upstream_other_order_and_no_pinning(self):
+        items = [("未分组", "某某频道", "https://x.test/1"),
+                 ("自建分组", "另一个频道", "https://x.test/2"),
+                 ("茂哥TV", "还有一个频道", "https://x.test/3"),
+                 ("央视频道", "CCTV1", "https://x.test/4")]
+        groups = output.build_groups(items, sort=False)
+        self.assertEqual([g for g, _ in groups],
+                         ["央视频道", "自建分组", "茂哥TV", "其他"])
+        self.assertEqual(sum(len(items) for _, items in groups), 4)
 
 
 class CiAssertionTests(unittest.TestCase):
     def test_network_source_without_speed_result_is_blocked(self):
-        groups = [("茂哥TV", [("置顶", "https://pin.test/live")]),
-                  ("央视频道", [("CCTV-1 综合", "https://bad.test/live")])]
+        groups = [("其他", [("未知频道", "https://bad.test/live")])]
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "tv.txt")
             output.write_txt(groups, path)
@@ -201,13 +210,27 @@ class CiAssertionTests(unittest.TestCase):
                     patch.object(ci_assert.settings, "get", return_value="2"), \
                     patch.object(ci_assert, "cached_results", return_value={}), \
                     patch.object(ci_assert, "cached_heights", return_value={}), \
-                    patch.object(ci_assert, "local_urls", return_value=set()), \
-                    patch.object(ci_assert, "local_group_names", return_value=set()), \
-                    patch.object(ci_assert, "_load_mgou_names", return_value=["置顶"]), \
                     contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as exited:
                     ci_assert.main()
         self.assertEqual(exited.exception.code, 1)
+
+    def test_upstream_group_is_allowed_when_speed_passes(self):
+        url = "https://ok.test/live"
+        groups = [("自建分组", [("某某频道", url)])]
+        results = {url: {"ok": True, "response_time": 0.2}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tv.txt")
+            output.write_txt(groups, path)
+            output.write_m3u(groups, os.path.join(tmp, "tv.m3u"))
+            with patch.object(sys, "argv", ["ci_assert.py", path]), \
+                    patch.object(ci_assert.settings, "get", return_value="2"), \
+                    patch.object(ci_assert, "cached_results", return_value=results), \
+                    patch.object(ci_assert, "cached_heights", return_value={}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as exited:
+                    ci_assert.main()
+        self.assertEqual(exited.exception.code, 0)
 
 
 if __name__ == "__main__":

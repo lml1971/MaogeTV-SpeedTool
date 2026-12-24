@@ -27,8 +27,8 @@ from bounded_pool import run_bounded
 
 PROBE_TIMEOUT = float(os.environ.get("PROBE_TIMEOUT", "8"))
 PROBE_WORKERS = int(os.environ.get("PROBE_WORKERS", "8"))
-PROBE_MAX_ITEMS = int(os.environ.get("PROBE_MAX_ITEMS", "300"))
-PROBE_BUDGET_SEC = float(os.environ.get("PROBE_BUDGET_SEC", "900"))
+PROBE_MAX_ITEMS = int(os.environ.get("PROBE_MAX_ITEMS", "-1"))
+PROBE_BUDGET_SEC = float(os.environ.get("PROBE_BUDGET_SEC", "7200"))
 PROBE_SAVE_EVERY = int(os.environ.get("PROBE_SAVE_EVERY", "24"))
 PROBE_CACHE_TTL = float(os.environ.get("PROBE_CACHE_TTL", str(10 * 24 * 3600)))
 # 成功分辨率可长期复用；抓流失败可能只是网络抖动，失败缓存单独缩短，

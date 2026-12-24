@@ -348,10 +348,7 @@ SORT_HEIGHT={flag('sort_height')}
 FIRST_SOURCE_PROBE={flag('first_source_probe')}
 # 首包超过该秒数或测速失败的 HTTP 源剔除；0=关闭卡顿剔除
 LAG_MAX_SEC={float(lag)}
-# 桌面工具把所有输入目录文件视作待测源，不额外套用 local_tv.txt 特权
-LOCAL_TV=__none__.txt
-LOCAL_FIRST=0
-# 测速参数
+# 测速参数（TXT 文件与远程源统一处理，无本地节目豁免）
 SPEED_TIMEOUT={float(cfg['speed_timeout'])}
 SPEED_WORKERS={int(cfg['speed_workers'])}
 SPEED_MAX_ITEMS={int(cfg['speed_max_items'])}

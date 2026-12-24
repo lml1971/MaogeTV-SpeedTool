@@ -6,9 +6,9 @@
     ★ 所有节目都归类：先按频道名语义识别，认不出的沿用上游组名，
       上游组名也不可用（未分组 / 空白 / 占位）时归入「其他」。
     ★ 不再按「能否归进标准组」丢弃任何节目，也没有置顶分组。
-    ★ 本地节目只参与分组，不参与内容校验、抓流或测速；同 URL 始终保留本地条目。
+    ★ 所有 TXT 文件与远程源统一参与内容校验、抓流和测速，没有本地节目特权。
     ★ 网络节目必须通过内容校验和首包测速；失败、超时、过慢或未测的一律舍弃。
-    ★ 测速可用节目排在同频道本地节目之后，再按首包耗时排序。
+    ★ 测速可用节目按首包耗时排序。
     ★ --snapshot 保存已清洗但未归一的中间条目，供增强阶段复用，
       避免二次抓取，也保留分辨率标签供 ffprobe 实测。
     ★ tv.txt 与 tv.m3u 由同一份分组结果同步写出。
@@ -23,9 +23,7 @@ from collections import OrderedDict
 
 import settings  # noqa: F401  必须先应用 settings.txt，再读下面的环境变量常量
 from canonical import canonical_name
-from output import (
-    write_txt, write_m3u, build_groups, CANONICAL_GROUPS,
-)
+from output import write_txt, write_m3u, build_groups
 from validate_lite import validate_urls, is_definitively_dead
 from speed_test_lite import (
     speed_test as lite_speed_test,
@@ -35,7 +33,6 @@ from probe_resolution import (
     probe_batch, relabel_name, ProbeCache, cached_heights,
 )
 import rank_lite
-import local_tv
 from grouping_common import (
     VALID_SCHEMES, HTTP_SCHEMES, DIRTY_NAME_MARKERS,
     parse_txt_groups, parse_m3u_groups, looks_like_m3u,
@@ -58,12 +55,6 @@ USER_AGENT = "Mozilla/5.0 (compatible; IPTV-Aggregator/2.0)"
 # ★ 以下开关都来自仓库根目录 settings.txt（每行都有中文注释）
 MIN_HEIGHT = int(os.environ.get("MIN_HEIGHT", "1080"))
 DELETE_MODE = settings.get("DELETE_MODE", "definitive").strip().lower()
-
-# 本地节目：用户自己实测可播，不参与死链剔除 / 清晰度门槛
-_LOCAL_URLS = set()
-# 本地节目里「模板中没有规则」的分组：url -> 组名，产物中原样保留该分组
-_LOCAL_FORCED_GROUPS = {}
-
 
 # ==================== [1] 抓取与解析（自动识别 txt / m3u）====================
 
@@ -315,34 +306,11 @@ def _label_height(nm: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def _load_local_items():
-    """读取本地节目文件，返回 ([(组名, 频道名, 地址)], {url: 强制分组})。
-
-    这些是用户在自己网络里实测过的源：只与上游节目一起聚合分组，排在每个
-    频道最前面，不参与内容校验、抓流、清晰度门槛或测速。相同 URL 保留本地条目。
-    分组规则见 local_tv.py：标准分组照常重新归类，非标准分组原样保留。
-    """
-    try:
-        items, forced, stats = local_tv.load()
-    except Exception as e:
-        print(f"[WARN] 解析本地节目失败: {e}", file=sys.stderr)
-        return [], {}
-    if not stats.get("exists"):
-        print(f"[LOCAL] 未找到本地节目 {local_tv.path()}（可选，在仓库根目录创建即可）")
-        return [], {}
-    print(f"[LOCAL] 本地节目 {local_tv.path()} -> {stats['items']} 条"
-          f"（重新分组 {stats['regroup']} 条、保留分组 {stats['kept']} 条）")
-    if stats["kept"]:
-        groups = [g for g in stats["groups"] if g not in CANONICAL_GROUPS]
-        print(f"[LOCAL] 模板中没有规则、原样保留的分组：{'、'.join(groups) or '无'}")
-    return items, forced
-
-
 def validate_stage(items):
-    """本地源直接保留；网络 HTTP 源按 DELETE_MODE 校验。
+    """所有 HTTP 源统一按 DELETE_MODE 校验，TXT 文件与远程源没有区别。
 
     strict 模式下，校验失败和预算未覆盖的网络源都剔除，不再因整批网络故障
-    而放开保留。definitive 仍可用于只需要保守剔除彻底死链的本地调试。
+    而放开保留。definitive 仍可用于只需要保守剔除彻底死链的调试。
     """
     if os.environ.get("DISABLE_VALIDATE", "0") == "1":
         print("[VALIDATE] 已关闭（DISABLE_VALIDATE=1），跳过内容校验")
@@ -353,13 +321,9 @@ def validate_stage(items):
 
     http_items = [(g, nm, u) for g, nm, u in items if u.startswith(HTTP_SCHEMES)]
     other_items = [(g, nm, u) for g, nm, u in items if not u.startswith(HTTP_SCHEMES)]
-    network_http = [item for item in http_items if item[2] not in _LOCAL_URLS]
-    results = validate_urls([(nm, u) for _, nm, u in network_http])
+    results = validate_urls([(nm, u) for _, nm, u in http_items])
     kept, dropped, kept_unknown = list(other_items), 0, 0
     for g, nm, u in http_items:
-        if u in _LOCAL_URLS:
-            kept.append((g, nm, u))
-            continue
         info = results.get(u)
         if info is None:
             if DELETE_MODE == "strict":
@@ -376,8 +340,7 @@ def validate_stage(items):
             kept_unknown += 1
         kept.append((g, nm, u))
     print(f"[VALIDATE] 策略={DELETE_MODE}，剔除 {dropped} 条无效网络源"
-          f"（本地免校验 {len(http_items) - len(network_http)} 条，"
-          f"保守保留未知结果 {kept_unknown} 条）")
+          f"（保守保留未知结果 {kept_unknown} 条）")
     return kept, dropped
 
 
@@ -386,15 +349,13 @@ def m3u_path_of(txt_path: str) -> str:
     return txt_path[:-len(".txt")] + ".m3u" if txt_path.endswith(".txt") else txt_path + ".m3u"
 
 
-def _write_out(items, dst, speed_results=None, heights=None,
-               forced_groups=None, label="[DONE]"):
+def _write_out(items, dst, speed_results=None, heights=None, label="[DONE]"):
     """组装分组 → 排序 → 写 tv.txt + tv.m3u，返回总条数。
 
     分组归类 / 去重 / 排序 / 组间排队全部委托 output.build_groups（唯一实现），
     与 normalize_tv.py 共用同一套规则，避免多处逻辑漂移。
     """
-    groups = build_groups(items, speed_results=speed_results, heights=heights,
-                          forced_groups=forced_groups)
+    groups = build_groups(items, speed_results=speed_results, heights=heights)
     write_txt(groups, dst)
     write_m3u(groups, m3u_path_of(dst))
     total = sum(len(it) for _, it in groups)
@@ -419,8 +380,7 @@ def regroup_and_write(items, dst: str, snapshot=None):
     if MIN_HEIGHT > 0:
         before = len(other)
         other = [(g, nm, u) for g, nm, u in other
-                 if u in _LOCAL_URLS
-                 or not _label_height(nm) or _label_height(nm) >= MIN_HEIGHT]
+                 if not _label_height(nm) or _label_height(nm) >= MIN_HEIGHT]
         if before != len(other):
             print(f"[INFO] 名称标签门槛 <{MIN_HEIGHT}p 预筛 {before - len(other)} 条")
 
@@ -441,16 +401,13 @@ def regroup_and_write(items, dst: str, snapshot=None):
     # 仓库里也已经有一份合法、规范、过了门槛的 tv.txt / tv.m3u。
     if os.environ.get("EARLY_WRITE", "true").lower() in ("1", "true", "yes"):
         _write_out([(g, canonical_name(nm, g), u) for g, nm, u in other],
-                   dst, forced_groups=_LOCAL_FORCED_GROUPS,
-                   label="[EARLY] 保底写出")
+                   dst, label="[EARLY] 保底写出")
 
     # ---- [阶段 2] 抓流实测（并发 + 条数/时间双预算）----
     probe_info = {}
     if os.environ.get("DISABLE_PROBE") != "1":
         seen_url, to_probe = set(), []
         for g, nm, url in other:
-            if url in _LOCAL_URLS:
-                continue                       # 本地源只分组，不抓流
             if _TAG_RE.search(nm) and url not in seen_url:
                 seen_url.add(url)
                 to_probe.append((nm, url))
@@ -480,9 +437,6 @@ def regroup_and_write(items, dst: str, snapshot=None):
     below = kept_fb = 0
     kept = []
     for g, nm, url in other:
-        if url in _LOCAL_URLS:               # 本地实测源不参与清晰度门槛
-            kept.append((g, nm, url))
-            continue
         h = _eff_height(nm, probe_info.get(url))
         if not h:
             kept_fb += 1
@@ -496,7 +450,7 @@ def regroup_and_write(items, dst: str, snapshot=None):
         print(f"[INFO] 清晰度门槛 <{MIN_HEIGHT}p 舍弃 {below} 条"
               f"（保守保留无标注 {kept_fb} 条）")
 
-    # ---- [阶段 4] 网络源测速：本地 URL 在入队前排除 ----
+    # ---- [阶段 4] 全量网络源测速 ----
     try:
         lag_max = float(settings.get("LAG_MAX_SEC", "0") or 0)
     except (ValueError, TypeError):
@@ -507,7 +461,7 @@ def regroup_and_write(items, dst: str, snapshot=None):
     if need_speed:
         seen, all_urls = set(), []
         for g, nm, url in other:
-            if url in _LOCAL_URLS or url in seen:
+            if url in seen:
                 continue
             seen.add(url)
             all_urls.append((f"{g}|{nm}", url))
@@ -523,16 +477,13 @@ def regroup_and_write(items, dst: str, snapshot=None):
         print("[SPEED] 速度排序与严格筛选均关闭：不测速")
 
     # ---- [阶段 4a] 严格筛选（LAG_MAX_SEC>0）----
-    # 本地源无条件保留；其余源必须确实拿到首包且不超过阈值。测速整体异常、
-    # 预算未覆盖及无法 HTTP 测速的 rtp/rtsp/udp 网络源同样剔除，不再故障放行。
+    # 所有源必须确实拿到首包且不超过阈值。测速整体异常、预算未覆盖及无法
+    # HTTP 测速的 rtp/rtsp/udp 网络源同样剔除，不再故障放行。
     if lag_max > 0:
         before = len(other)
         kept = []
         drop_fail = drop_slow = drop_untested = 0
         for g, nm, url in other:
-            if url in _LOCAL_URLS:
-                kept.append((g, nm, url))
-                continue
             if not url.startswith(HTTP_SCHEMES):
                 drop_untested += 1
                 continue
@@ -554,16 +505,14 @@ def regroup_and_write(items, dst: str, snapshot=None):
         other = kept
         print(f"[SPEED-STRICT] 剔除 {before - len(other)} 条网络源"
               f"（失败 {drop_fail}、首包>{lag_max}s {drop_slow}、未测/不支持 {drop_untested}），"
-              f"保留 {len(other)} 条（含本地免测源）")
+              f"保留 {len(other)} 条")
 
     # ---- [阶段 4b] 默认首源出图校验（仅当 settings.txt 里 FIRST_SOURCE_PROBE=1）----
-    # 只校验通过网络源严格筛选后的首源，本地源不抓流。
+    # 只校验通过网络源严格筛选后的首源。
     if (settings.flag("FIRST_SOURCE_PROBE", False) and
             os.environ.get("DISABLE_PROBE") != "1"):
         by_channel = OrderedDict()
         for g, nm, url in other:
-            if url in _LOCAL_URLS:
-                continue
             key = (g, canonical_name(nm, g))
             urls = by_channel.setdefault(key, [])
             if url not in urls:
@@ -590,8 +539,7 @@ def regroup_and_write(items, dst: str, snapshot=None):
 
     # ---- [阶段 5] 最终写出（此处归一，保证命名满足 CI 断言）----
     _write_out([(g, canonical_name(nm, g), u) for g, nm, u in other],
-               dst, speed_results=speed_results, heights=heights,
-               forced_groups=_LOCAL_FORCED_GROUPS)
+               dst, speed_results=speed_results, heights=heights)
 
 
 def _bootstrap(dst: str):
@@ -630,14 +578,6 @@ def main():
                 sys.exit(0)
             _bootstrap(args.outfile)
         sources_items = aggregate(sources)
-
-    # ---- 本地节目：只参与分组；最先入场，同 URL 去重时保留本地条目 ----
-    global _LOCAL_URLS, _LOCAL_FORCED_GROUPS
-    local_items, local_forced = _load_local_items()
-    _LOCAL_URLS = {u for _, _, u in local_items}
-    _LOCAL_FORCED_GROUPS = dict(local_forced)
-    if local_items:
-        sources_items.insert(0, local_items)
 
     # ---- 组名处理：只执行显式黑名单；其余组名都可作为归类回退沿用 ----
     group_bl = _load_blacklist(GROUP_BLACKLIST_FILE, "组名黑名单")

@@ -13,7 +13,7 @@
     1. 名称唯一形态（阻断）：所有组内都不允许残留 canonical 别名写法。
     2. 分组有效（阻断）：组名不能为空，也不能把「未分组」等占位名写进产物。
     3. URL 唯一（阻断）：tv.txt 全文件不允许重复地址。
-    4. 严格测速与顺序（阻断）：网络源必须有合格实测，本地源优先且不参与测速。
+    4. 严格测速与顺序（阻断）：所有网络源都必须有合格实测，无本地豁免。
     5. 双格式一致性（阻断）：tv.m3u 与 tv.txt 的组名 / 条目 / 顺序完全一致。
     6. 环境警告（非阻断）：产物为空时提示上游可能全挂；CI_STRICT=1 可升级为阻断。
 """
@@ -30,7 +30,7 @@ from grouping_common import (
 )
 from speed_test_lite import cached_results
 from probe_resolution import cached_heights
-from rank_lite import rank_key, local_urls
+from rank_lite import rank_key
 
 DEFAULT = "tv.txt"
 STRICT = os.environ.get("CI_STRICT", "0").lower() in ("1", "true", "yes")
@@ -125,7 +125,7 @@ def main():
     if duplicate_urls:
         failures.append(f"[去重] 重复 URL {len(duplicate_urls)} 个，示例：{duplicate_urls[:5]}")
 
-    # 4. 严格测速 + 同频道顺序（阻断级）：本地免测，其余必须真实成功
+    # 4. 严格测速 + 同频道顺序（阻断级）：所有源必须真实成功，无本地免测
     speed_results = cached_results([(nm, url) for _, nm, url in entries])
     heights = cached_heights([url for _, _, url in entries])
     try:
@@ -133,11 +133,8 @@ def main():
     except (ValueError, TypeError):
         lag_max = 0.0
     if lag_max > 0:
-        local_url_set = local_urls()
         not_passed = []
         for g, nm, url in entries:
-            if url in local_url_set:
-                continue
             result = speed_results.get(url)
             try:
                 rt = float(result["response_time"]) if result else None
@@ -158,7 +155,7 @@ def main():
         if keys != sorted(keys):
             bad_speed_order.append(f"{g}/{nm}")
     if bad_speed_order:
-        failures.append(f"[排序] 同频道线路未按「本地→清晰度→速度」排序："
+        failures.append(f"[排序] 同频道线路未按「清晰度→速度」排序："
                         f"{'、'.join(bad_speed_order[:10])}")
 
     # 5. 双格式一致性（阻断级）：tv.m3u 必须与 tv.txt 完全对应

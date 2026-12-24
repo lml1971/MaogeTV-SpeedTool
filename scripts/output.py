@@ -20,7 +20,7 @@ import urllib.parse
 from collections import OrderedDict
 
 from canonical import canonical_name, is_known_alias
-from rank_lite import rank_key, local_entries
+from rank_lite import rank_key
 from grouping_common import OTHER_GROUP, UNUSABLE_GROUPS
 
 M3U_HEAD = "#EXTM3U"
@@ -247,34 +247,19 @@ def resolve_group(name: str, upstream_group: str):
     return OTHER_GROUP, "other"
 
 
-def build_groups(items, speed_results=None, sort=True, heights=None,
-                 forced_groups=None):
+def build_groups(items, speed_results=None, sort=True, heights=None):
     """把扁平 [(组名, 频道名, 地址), ...] 组装成唯一、有序的分组。
 
     先按 URL 全局去重，再逐条归类：能语义识别的进标准组，认不出的沿用
     上游组名，上游组名也不可用时归入「其他」；没有任何条目因分组被丢弃。
-    同 URL 始终优先保留本地版本。不同 URL 即使属于同一频道也全部保留，
-    并按 rank_lite.rank_key 排序（本地节目优先 → 实测清晰度 → 首包耗时）。
+    同 URL 保留首次出现的条目。不同 URL 即使属于同一频道也全部保留，
+    并按 rank_lite.rank_key 排序（实测清晰度 → 首包耗时）。
     调用方负责提前 canonical 归一频道名。
-
-    forced_groups: {url: 组名} —— 本地节目里「模板中没有规则」的分组，
-    原样保留成独立分组（排在标准分组之后），不参与语义归类。
     """
     speed_results = speed_results or {}
     heights = heights or {}
-    forced_groups = forced_groups or {}
     seen_urls = set()
     duplicate_count = 0
-
-    # 不依赖调用方的入场顺序：稳定地把本地条目放到同 URL 网络条目前。
-    items = list(items)
-    local_entry_set = local_entries()
-    if local_entry_set:
-        local_items = [item for item in items
-                       if (canonical_name(item[1], item[0]), item[2]) in local_entry_set]
-        network_items = [item for item in items
-                         if (canonical_name(item[1], item[0]), item[2]) not in local_entry_set]
-        items = local_items + network_items
 
     buckets = OrderedDict()
     upstream_count = 0
@@ -286,14 +271,12 @@ def build_groups(items, speed_results=None, sort=True, heights=None,
             duplicate_count += 1
             continue
         seen_urls.add(url)
-        target = forced_groups.get(url)
-        if target is None:
-            target, mode = resolve_group(nm, g)
-            if mode == "upstream":
-                upstream_count += 1
-                upstream_group_names[target] = None
-            elif mode == "other":
-                other_count += 1
+        target, mode = resolve_group(nm, g)
+        if mode == "upstream":
+            upstream_count += 1
+            upstream_group_names[target] = None
+        elif mode == "other":
+            other_count += 1
         bucket = buckets.setdefault(target, OrderedDict())
         bucket.setdefault(nm, OrderedDict())[url] = None
 

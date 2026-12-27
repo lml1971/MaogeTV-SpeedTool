@@ -12,6 +12,7 @@ DATA_FILES = [
     (str(ROOT / "group_blacklist.txt"), "."),
     (str(ROOT / "name_blacklist.txt"), "."),
     (str(ROOT / "logo_index.txt"), "."),
+    (str(ROOT / "region_keywords.txt"), "."),
     (str(ROOT / "settings.txt"), "."),
     (str(ASSETS / "maoge.ico"), "assets"),
     (str(ASSETS / "maoge.png"), "assets"),

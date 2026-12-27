@@ -9,11 +9,11 @@
     0 = 通过（或仅有警告）
     1 = 存在阻断级违规
 
-本版断言（全量归类模式 —— 语义未命中时允许上游组名或「其他」，不设置置顶）：
+本版断言（严格归组模式 —— 无效兜底组和无法识别条目不得进入产物）：
     1. 名称唯一形态（阻断）：所有组内都不允许残留 canonical 别名写法。
     2. 分组有效（阻断）：组名不能为空，也不能把「未分组」等占位名写进产物。
     3. URL 唯一（阻断）：tv.txt 全文件不允许重复地址。
-    4. 严格测速与顺序（阻断）：所有网络源都必须有合格实测，无本地豁免。
+    4. 严格测速与顺序（阻断）：所有网络源都必须有合格的首包与速率实测。
     5. 双格式一致性（阻断）：tv.m3u 与 tv.txt 的组名 / 条目 / 顺序完全一致。
     6. 环境警告（非阻断）：产物为空时提示上游可能全挂；CI_STRICT=1 可升级为阻断。
 """
@@ -25,9 +25,8 @@ from collections import OrderedDict
 
 import settings
 from canonical import canonical_name
-from grouping_common import (
-    OTHER_GROUP, UNUSABLE_GROUPS, is_genre_line, clean_group_name,
-)
+from grouping_common import is_genre_line, clean_group_name
+from output import GROUP_ORDER, channel_sort_key
 from speed_test_lite import cached_results
 from probe_resolution import cached_heights
 from rank_lite import rank_key
@@ -108,10 +107,30 @@ def main():
         failures.append("[名称规范] 仍存在未归一的别名写法"
                         f"（共 {len(alias_left)} 处，示例：{'；'.join(shown)}）")
 
-    # 2. 分组有效（阻断级）：上游自定义组和「其他」都合法，但空组名、
-    #    「未分组」等占位名必须已在归类时转换成「其他」。
-    invalid_groups = [g for g in groups
-                      if not g.strip() or (g in UNUSABLE_GROUPS and g != OTHER_GROUP)]
+    # 1a. 组内频道顺序（阻断级）：CCTV 按编号，其余按名称。
+    bad_channel_order = []
+    for g, names in groups.items():
+        keys = [channel_sort_key(nm) for nm in names]
+        if keys != sorted(keys):
+            bad_channel_order.append(g)
+    if bad_channel_order:
+        failures.append(f"[排序] 组内频道未按名称规则排序："
+                        f"{'、'.join(bad_channel_order[:10])}")
+
+    # 1b. 组间顺序（阻断级）：标准组按 GROUP_ORDER，自定义组排在最后。
+    actual_order = list(groups)
+    expected_order = [g for g in GROUP_ORDER if g in groups]
+    expected_order += [g for g in actual_order if g not in expected_order]
+    if actual_order != expected_order:
+        i = next((i for i, (a, b) in enumerate(zip(actual_order, expected_order))
+                  if a != b), 0)
+        failures.append(f"[排序] 分组顺序错误：第 {i + 1} 组为「{actual_order[i]}」，"
+                        f"应为「{expected_order[i]}」")
+
+    # 2. 分组有效（阻断级）：上游自定义组合法，但空组名、「未分组」等
+    #    占位名必须已在归类时被剔除或归入标准组。
+    placeholder = {"", "未分组", "未分类", "其他", "其它", "其他频道", "其它频道"}
+    invalid_groups = [g for g in groups if not g.strip() or g in placeholder]
     if invalid_groups:
         failures.append(f"[分组] 存在空组名或占位分组：{'、'.join(invalid_groups[:20])}")
 
@@ -125,13 +144,17 @@ def main():
     if duplicate_urls:
         failures.append(f"[去重] 重复 URL {len(duplicate_urls)} 个，示例：{duplicate_urls[:5]}")
 
-    # 4. 严格测速 + 同频道顺序（阻断级）：所有源必须真实成功，无本地免测
+    # 4. 严格测速 + 同频道顺序（阻断级）：所有源必须真实成功且达到速率下限
     speed_results = cached_results([(nm, url) for _, nm, url in entries])
     heights = cached_heights([url for _, _, url in entries])
     try:
         lag_max = float(settings.get("LAG_MAX_SEC", "0") or 0)
     except (ValueError, TypeError):
         lag_max = 0.0
+    try:
+        min_kbps = float(settings.get("SPEED_MIN_KBPS", "0") or 0)
+    except (ValueError, TypeError):
+        min_kbps = 0.0
     if lag_max > 0:
         not_passed = []
         for g, nm, url in entries:
@@ -140,10 +163,19 @@ def main():
                 rt = float(result["response_time"]) if result else None
             except (KeyError, TypeError, ValueError):
                 rt = None
-            if not result or not result.get("ok") or rt is None or rt > lag_max:
+            kbps = result.get("kbps") if result else None
+            slow_rate = False
+            if min_kbps > 0 and kbps is not None:
+                try:
+                    slow_rate = float(kbps) < min_kbps
+                except (TypeError, ValueError):
+                    slow_rate = False
+            if (not result or not result.get("ok") or rt is None
+                    or rt > lag_max or slow_rate):
                 not_passed.append(f"{g}/{nm}")
         if not_passed:
-            failures.append(f"[严格测速] 存在失败、过慢或无有效实测的网络源 {len(not_passed)} 条："
+            failures.append(f"[严格测速] 存在失败、过慢、速率不足或无有效实测的网络源 "
+                            f"{len(not_passed)} 条："
                             f"{'、'.join(not_passed[:10])}")
 
     by_channel = OrderedDict()

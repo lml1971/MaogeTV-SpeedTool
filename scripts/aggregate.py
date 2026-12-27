@@ -3,11 +3,11 @@
 """aggregate.py —— 多源聚合、语义分组、URL 去重与严格测速筛选。
 
 核心约束：
-    ★ 所有节目都归类：先按频道名语义识别，认不出的沿用上游组名，
-      上游组名也不可用（未分组 / 空白 / 占位）时归入「其他」。
-    ★ 不再按「能否归进标准组」丢弃任何节目，也没有置顶分组。
+    ★ 分组统一由 output 规则判定；地方/其他、港澳台、音乐和外国台继续细分，
+      无效兜底组与无法可靠归类的条目舍弃，仅保留有明确归属的节目。
     ★ 所有 TXT 文件与远程源统一参与内容校验、抓流和测速，没有本地节目特权。
-    ★ 网络节目必须通过内容校验和首包测速；失败、超时、过慢或未测的一律舍弃。
+    ★ 网络节目必须通过内容校验、首包测速和速率下限；失败、超时、过慢、
+      速率不足或未测的一律舍弃。
     ★ 测速可用节目按首包耗时排序。
     ★ --snapshot 保存已清洗但未归一的中间条目，供增强阶段复用，
       避免二次抓取，也保留分辨率标签供 ffprobe 实测。
@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
@@ -55,6 +56,10 @@ USER_AGENT = "Mozilla/5.0 (compatible; IPTV-Aggregator/2.0)"
 # ★ 以下开关都来自仓库根目录 settings.txt（每行都有中文注释）
 MIN_HEIGHT = int(os.environ.get("MIN_HEIGHT", "1080"))
 DELETE_MODE = settings.get("DELETE_MODE", "definitive").strip().lower()
+try:
+    SPEED_MIN_KBPS = float(settings.get("SPEED_MIN_KBPS", "0") or 0)
+except (ValueError, TypeError):
+    SPEED_MIN_KBPS = 0.0
 
 # ==================== [1] 抓取与解析（自动识别 txt / m3u）====================
 
@@ -232,7 +237,7 @@ def _read_text(path: str) -> str:
 
 
 def _load_blacklist(path: str, label: str) -> set:
-    """黑名单文件：每行一个名称，# 开头为注释（不支持行内注释）。"""
+    """黑名单文件：每行一个关键字，# 开头为注释（不支持行内注释）。"""
     if not os.path.exists(path):
         print(f"[WARN] 未找到{label}: {path}（在仓库根目录创建即可启用）", file=sys.stderr)
         return set()
@@ -243,6 +248,13 @@ def _load_blacklist(path: str, label: str) -> set:
             names.add(s)
     print(f"[BL] {label}载入 {len(names)} 条（{path}）")
     return names
+
+
+def _blacklist_hit(text: str, keywords: set) -> bool:
+    """忽略大小写与全半角的子串命中，保留空格差异。"""
+    normalized = unicodedata.normalize("NFKC", text or "").casefold()
+    return any(unicodedata.normalize("NFKC", keyword).casefold() in normalized
+               for keyword in keywords)
 
 
 _NAME_BL = None
@@ -256,7 +268,7 @@ def _name_blacklist() -> set:
 
 
 def apply_group_blacklist(sources_items, blacklist: set):
-    """对上游「原始组名」生效：命中的分组整组剔除。"""
+    """对上游「原始组名」生效：命中任一关键字即整组剔除。"""
     if not blacklist:
         return sources_items, 0
     out, dropped = [], 0
@@ -264,7 +276,7 @@ def apply_group_blacklist(sources_items, blacklist: set):
     for src in sources_items:
         keep = []
         for g, nm, url in src:
-            if g in blacklist:
+            if _blacklist_hit(g, blacklist):
                 dropped += 1
                 if g not in dropped_groups:
                     dropped_groups.append(g)
@@ -371,7 +383,7 @@ def regroup_and_write(items, dst: str, snapshot=None):
     name_bl = _name_blacklist()
     if name_bl:
         before = len(other)
-        other = [t for t in other if t[1] not in name_bl]
+        other = [t for t in other if not _blacklist_hit(t[1], name_bl)]
         if before != len(other):
             print(f"[BL] 频道名黑名单剔除 {before - len(other)} 条")
 
@@ -384,11 +396,9 @@ def regroup_and_write(items, dst: str, snapshot=None):
         if before != len(other):
             print(f"[INFO] 名称标签门槛 <{MIN_HEIGHT}p 预筛 {before - len(other)} 条")
 
-    # ---- [阶段 0c] 全量保留，不再做归类预筛 ----
-    # 外国、未知、不规则条目同样进入后续校验与测速；最终在 build_groups 里
-    # 先语义归类，认不出的沿用上游组名，上游组名也不可用时归入「其他」。
-
-    # ---- [阶段 0d] 剔除无效源（内容级并发探测，带缓存与预算）----
+    # ---- [阶段 0c] 剔除无效源（内容级并发探测，带缓存与预算）----
+    # build_groups 统一执行严格归组；其他/未分组、来源容器和无法识别国家的
+    # 外国台不再兜底，无法可靠归类的条目在这里被舍弃。
     other, _vdropped = validate_stage(other)
 
     # 增强阶段复用这一份已清洗、仍带清晰度标签的条目，不重复抓取；
@@ -477,12 +487,12 @@ def regroup_and_write(items, dst: str, snapshot=None):
         print("[SPEED] 速度排序与严格筛选均关闭：不测速")
 
     # ---- [阶段 4a] 严格筛选（LAG_MAX_SEC>0）----
-    # 所有源必须确实拿到首包且不超过阈值。测速整体异常、预算未覆盖及无法
-    # HTTP 测速的 rtp/rtsp/udp 网络源同样剔除，不再故障放行。
+    # 所有源必须确实拿到首包且不超过阈值，首包后的实测速率也不得低于下限。
+    # 测速整体异常、预算未覆盖及无法 HTTP 测速的 rtp/rtsp/udp 源同样剔除。
     if lag_max > 0:
         before = len(other)
         kept = []
-        drop_fail = drop_slow = drop_untested = 0
+        drop_fail = drop_slow = drop_rate = drop_untested = 0
         for g, nm, url in other:
             if not url.startswith(HTTP_SCHEMES):
                 drop_untested += 1
@@ -501,11 +511,21 @@ def regroup_and_write(items, dst: str, snapshot=None):
             if rt > lag_max:
                 drop_slow += 1
                 continue
+            kbps = r.get("kbps")
+            if SPEED_MIN_KBPS > 0 and kbps is not None:
+                try:
+                    if float(kbps) < SPEED_MIN_KBPS:
+                        drop_rate += 1
+                        continue
+                except (TypeError, ValueError):
+                    pass
             kept.append((g, nm, url))
         other = kept
+        rate_note = (f"、速率<{SPEED_MIN_KBPS:g}KB/s {drop_rate}"
+                     if SPEED_MIN_KBPS > 0 else "")
         print(f"[SPEED-STRICT] 剔除 {before - len(other)} 条网络源"
-              f"（失败 {drop_fail}、首包>{lag_max}s {drop_slow}、未测/不支持 {drop_untested}），"
-              f"保留 {len(other)} 条")
+              f"（失败 {drop_fail}、首包>{lag_max}s {drop_slow}{rate_note}、"
+              f"未测/不支持 {drop_untested}），保留 {len(other)} 条")
 
     # ---- [阶段 4b] 默认首源出图校验（仅当 settings.txt 里 FIRST_SOURCE_PROBE=1）----
     # 只校验通过网络源严格筛选后的首源。

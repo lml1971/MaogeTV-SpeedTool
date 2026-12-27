@@ -30,6 +30,7 @@ SOURCE_SUFFIXES = {".txt", ".m3u", ".m3u8"}
 NON_SOURCE_FILES = {
     "settings.txt", "sources.txt", "channel_alias.txt", "channel_groups.txt",
     "group_blacklist.txt", "name_blacklist.txt", "logo_index.txt",
+    "region_keywords.txt",
 }
 CACHE_FILES = ("probe_cache.json", "speed_cache.json", "validate_cache.json")
 FFMPEG_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
@@ -325,16 +326,34 @@ def default_options():
         "first_source_probe": True,
         "lag_filter": True,
         "lag_max_sec": 2.0,
+        "speed_min_kbps": 24.0,
         "speed_timeout": 3.0,
         "speed_workers": 8,
+        "speed_host_concurrency": 4,
         "speed_budget_sec": 3600,
         "speed_max_items": -1,
+        "speed_cache_ttl": 86400,
+        "speed_read_bytes": 32768,
         "validate_timeout": 5.0,
         "validate_workers": 8,
+        "validate_host_concurrency": 3,
         "validate_budget_sec": 3600,
+        "validate_max_items": -1,
+        "validate_cache_ttl": 21600,
+        "validate_fail_ttl": 900,
+        "validate_read_bytes": 32768,
         "probe_timeout": 8.0,
         "probe_workers": 2,
         "probe_budget_sec": 7200,
+        "probe_max_items": -1,
+        "probe_cache_ttl": 864000,
+        "probe_fail_cache_ttl": 21600,
+        "first_probe_max_items": -1,
+        "first_probe_budget_sec": 7200,
+        "request_timeout": 20.0,
+        "mirror_timeout": 15.0,
+        "max_retry": 2,
+        "source_accel": True,
         "clear_cache": False,
         "open_output": True,
         "ffprobe_path": "",
@@ -361,26 +380,39 @@ SORT_HEIGHT={flag('sort_height')}
 FIRST_SOURCE_PROBE={flag('first_source_probe')}
 # 首包超过该秒数或测速失败的 HTTP 源剔除；0=关闭卡顿剔除
 LAG_MAX_SEC={float(lag)}
+# 首包之后实测下行速率低于该 KB/s 的卡顿源剔除；0=关闭
+SPEED_MIN_KBPS={float(cfg['speed_min_kbps'])}
 # 测速参数（TXT 文件与远程源统一处理，无本地节目豁免）
 SPEED_TIMEOUT={float(cfg['speed_timeout'])}
 SPEED_WORKERS={int(cfg['speed_workers'])}
+SPEED_HOST_CONCURRENCY={int(cfg['speed_host_concurrency'])}
 SPEED_MAX_ITEMS={int(cfg['speed_max_items'])}
 SPEED_BUDGET_SEC={int(cfg['speed_budget_sec'])}
-SPEED_CACHE_TTL=86400
-# 同一 host 限流，避免测速并发把单台服务器打满
-SPEED_HOST_CONCURRENCY=4
+SPEED_CACHE_TTL={int(cfg['speed_cache_ttl'])}
+SPEED_READ_BYTES={int(cfg['speed_read_bytes'])}
 # 内容校验参数
 VALIDATE_TIMEOUT={float(cfg['validate_timeout'])}
 VALIDATE_WORKERS={int(cfg['validate_workers'])}
+VALIDATE_HOST_CONCURRENCY={int(cfg['validate_host_concurrency'])}
+VALIDATE_MAX_ITEMS={int(cfg['validate_max_items'])}
 VALIDATE_BUDGET_SEC={int(cfg['validate_budget_sec'])}
-VALIDATE_MAX_ITEMS=-1
+VALIDATE_CACHE_TTL={int(cfg['validate_cache_ttl'])}
+VALIDATE_FAIL_TTL={int(cfg['validate_fail_ttl'])}
+VALIDATE_READ_BYTES={int(cfg['validate_read_bytes'])}
 # FFprobe 参数
 PROBE_TIMEOUT={float(cfg['probe_timeout'])}
 PROBE_WORKERS={int(cfg['probe_workers'])}
-PROBE_MAX_ITEMS=-1
+PROBE_MAX_ITEMS={int(cfg['probe_max_items'])}
 PROBE_BUDGET_SEC={int(cfg['probe_budget_sec'])}
-FIRST_PROBE_MAX_ITEMS=-1
-FIRST_PROBE_BUDGET_SEC=7200
+PROBE_CACHE_TTL={int(cfg['probe_cache_ttl'])}
+PROBE_FAIL_CACHE_TTL={int(cfg['probe_fail_cache_ttl'])}
+FIRST_PROBE_MAX_ITEMS={int(cfg['first_probe_max_items'])}
+FIRST_PROBE_BUDGET_SEC={int(cfg['first_probe_budget_sec'])}
+# 源抓取参数
+REQUEST_TIMEOUT={float(cfg['request_timeout'])}
+MIRROR_TIMEOUT={float(cfg['mirror_timeout'])}
+MAX_RETRY={int(cfg['max_retry'])}
+SOURCE_ACCEL={flag('source_accel')}
 """
 
 
@@ -453,15 +485,29 @@ def validate_options(cfg):
             raise ValueError(f"源文件不存在：{path}")
     ranges = (
         ("lag_max_sec", 0, 60, "卡顿阈值"),
+        ("speed_min_kbps", 0, 100000, "测速速率下限"),
         ("speed_timeout", 0.5, 60, "测速超时"),
         ("speed_workers", 1, 128, "测速并发"),
+        ("speed_host_concurrency", 1, 64, "测速同 host 并发"),
         ("speed_budget_sec", 1, 86400, "测速预算"),
+        ("speed_cache_ttl", 0, 31536000, "测速缓存有效期"),
+        ("speed_read_bytes", 1024, 1048576, "测速采样字节数"),
         ("validate_timeout", 0.5, 60, "死链探测超时"),
         ("validate_workers", 1, 128, "死链探测并发"),
+        ("validate_host_concurrency", 1, 64, "死链同 host 并发"),
         ("validate_budget_sec", 1, 86400, "死链探测预算"),
+        ("validate_cache_ttl", 0, 31536000, "死链成功缓存有效期"),
+        ("validate_fail_ttl", 0, 31536000, "死链失败缓存有效期"),
+        ("validate_read_bytes", 4096, 1048576, "死链内容采样字节数"),
         ("probe_timeout", 1, 120, "清晰度探测超时"),
         ("probe_workers", 1, 64, "清晰度探测并发"),
         ("probe_budget_sec", 1, 86400, "清晰度探测预算"),
+        ("probe_cache_ttl", 0, 31536000, "清晰度成功缓存有效期"),
+        ("probe_fail_cache_ttl", 0, 31536000, "清晰度失败缓存有效期"),
+        ("first_probe_budget_sec", 1, 86400, "首源出图预算"),
+        ("request_timeout", 1, 120, "源抓取超时"),
+        ("mirror_timeout", 1, 120, "镜像抓取超时"),
+        ("max_retry", 0, 10, "源抓取重试次数"),
     )
     for key, low, high, label in ranges:
         value = float(cfg[key])
@@ -469,10 +515,14 @@ def validate_options(cfg):
             raise ValueError(f"{label}应在 {low}～{high} 之间")
     if cfg["delete_mode"] not in {"strict", "definitive", "off"}:
         raise ValueError("死链策略无效")
-    if int(cfg["min_height"]) not in {0, 720, 1080, 2160}:
+    if int(cfg["min_height"]) not in {0, 360, 480, 720, 1080, 2160}:
         raise ValueError("清晰度门槛无效")
-    if int(cfg["speed_max_items"]) < -1:
-        raise ValueError("测速条数上限应为 -1（不限）或正整数")
+    for key, label in (("speed_max_items", "测速条数上限"),
+                       ("validate_max_items", "死链条数上限"),
+                       ("probe_max_items", "清晰度条数上限"),
+                       ("first_probe_max_items", "首源出图条数上限")):
+        if int(cfg[key]) < -1:
+            raise ValueError(f"{label}应为 -1（不限）或正整数")
 
 
 def run_pipeline(cfg):
@@ -577,8 +627,9 @@ def self_test():
         (source_dir / "test.txt").write_text(
             "央视频道,#genre#\nCCTV-1 综合,rtp://239.1.1.1:1000\n"
             "卫视频道,#genre#\n湖南卫视,rtp://239.1.2.1:1000\n"
-            "自建分组,#genre#\n某某频道,rtp://239.1.3.1:1000\n"
-            "未分组,#genre#\n另一个频道,rtp://239.1.4.1:1000\n",
+            "地方频道,#genre#\n佛山新闻综合,rtp://239.1.3.1:1000\n"
+            "自建分组,#genre#\n某某频道,rtp://239.1.4.1:1000\n"
+            "未分组,#genre#\n另一个频道,rtp://239.1.5.1:1000\n",
             encoding="utf-8",
         )
         cfg = default_options()
@@ -595,8 +646,10 @@ def self_test():
             txt = (output_dir / "TV.txt").read_text(encoding="utf-8")
             assert result == {"groups": 4, "total": 4}, result
             assert "CCTV-1 综合,rtp://239.1.1.1:1000" in txt
-            assert "自建分组,#genre#\n某某频道,rtp://239.1.3.1:1000" in txt
-            assert "其他,#genre#\n另一个频道,rtp://239.1.4.1:1000" in txt
+            assert "佛山综合,rtp://239.1.3.1:1000" in txt
+            assert "广东频道,#genre#" in txt
+            assert "自建分组,#genre#\n某某频道,rtp://239.1.4.1:1000" in txt
+            assert "另一个频道" not in txt
             assert (output_dir / "TV.m3u").is_file()
             assert (output_dir / "settings.txt").is_file()
             print("SELF-TEST PASSED", flush=True)
@@ -659,12 +712,19 @@ class DesktopApp:
         defaults.update({k: v for k, v in saved.items() if k in defaults})
 
         for key in ("sort_speed", "sort_height", "first_source_probe", "lag_filter",
-                    "clear_cache", "open_output"):
+                    "source_accel", "clear_cache", "open_output"):
             self.vars[key] = tk.BooleanVar(value=bool(defaults[key]))
         for key in ("input_dir", "output_dir", "ffprobe_path", "lag_max_sec",
-                    "speed_timeout", "speed_workers", "speed_budget_sec", "speed_max_items",
-                    "validate_timeout", "validate_workers", "validate_budget_sec",
-                    "probe_timeout", "probe_workers", "probe_budget_sec"):
+                    "speed_min_kbps", "speed_timeout", "speed_workers",
+                    "speed_host_concurrency", "speed_budget_sec", "speed_max_items",
+                    "speed_cache_ttl", "speed_read_bytes",
+                    "validate_timeout", "validate_workers", "validate_host_concurrency",
+                    "validate_budget_sec", "validate_max_items", "validate_cache_ttl",
+                    "validate_fail_ttl", "validate_read_bytes",
+                    "probe_timeout", "probe_workers", "probe_budget_sec",
+                    "probe_max_items", "probe_cache_ttl", "probe_fail_cache_ttl",
+                    "first_probe_max_items", "first_probe_budget_sec",
+                    "request_timeout", "mirror_timeout", "max_retry"):
             self.vars[key] = tk.StringVar(value=str(defaults[key]))
         self.delete_display = tk.StringVar()
         self.height_display = tk.StringVar()
@@ -676,7 +736,10 @@ class DesktopApp:
             "只删彻底死链（保守）": "definitive",
             "不删除死链": "off",
         }
-        self.height_map = {"不限制": 0, "至少 720p": 720, "至少 1080p": 1080, "只要 4K": 2160}
+        self.height_map = {
+            "不限制": 0, "至少 360p": 360, "至少 480p": 480,
+            "至少 720p": 720, "至少 1080p": 1080, "只要 4K": 2160,
+        }
         self.delete_display.set(next(k for k, v in self.delete_map.items()
                                      if v == defaults["delete_mode"]))
         self.height_display.set(next(k for k, v in self.height_map.items()
@@ -778,59 +841,94 @@ class DesktopApp:
         advanced = ttk.Frame(notebook, padding=8)
         notebook.add(basic, text="基本设置")
         notebook.add(advanced, text="高级设置")
+
         basic.columnconfigure(1, weight=1)
-        ttk.Label(basic, text="死链处理").grid(row=0, column=0, sticky="w", pady=5)
+        ttk.Label(basic, text="死链处理").grid(row=0, column=0, sticky="w", pady=4)
         ttk.Combobox(basic, textvariable=self.delete_display, state="readonly",
-                     values=list(self.delete_map)).grid(row=0, column=1, sticky="ew", pady=5)
-        ttk.Label(basic, text="清晰度门槛").grid(row=1, column=0, sticky="w", pady=5)
+                     values=list(self.delete_map)).grid(
+                         row=0, column=1, sticky="ew", pady=4)
+        ttk.Label(basic, text="清晰度门槛").grid(row=1, column=0, sticky="w", pady=4)
         ttk.Combobox(basic, textvariable=self.height_display, state="readonly",
-                     values=list(self.height_map)).grid(row=1, column=1, sticky="ew", pady=5)
+                     values=list(self.height_map)).grid(
+                         row=1, column=1, sticky="ew", pady=4)
+        ttk.Label(basic, text="速率下限（KB/s）").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Spinbox(basic, from_=0, to=100000, increment=8,
+                    textvariable=self.vars["speed_min_kbps"], width=10).grid(
+                        row=2, column=1, sticky="w", pady=4)
+        ttk.Label(basic, text="卡顿阈值（秒）").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Spinbox(basic, from_=0.1, to=60, increment=0.5,
+                    textvariable=self.vars["lag_max_sec"], width=10).grid(
+                        row=3, column=1, sticky="w", pady=4)
         checks = (
             ("sort_speed", "按本机首包速度排序（快的在前）"),
             ("sort_height", "按实测清晰度排序（高清在前）"),
             ("first_source_probe", "校验每个频道首源能否出图"),
-            ("lag_filter", "剔除测速失败或首包过慢的卡顿源"),
+            ("lag_filter", "剔除测速失败、首包过慢或速率不足的卡顿源"),
             ("clear_cache", "本次运行前清空旧缓存"),
             ("open_output", "完成后打开输出目录"),
         )
-        for i, (key, text) in enumerate(checks, 2):
+        for i, (key, text) in enumerate(checks, 4):
             ttk.Checkbutton(basic, text=text, variable=self.vars[key]).grid(
-                row=i, column=0, columnspan=2, sticky="w", pady=4)
-        ttk.Label(basic, text="卡顿阈值（秒）").grid(row=8, column=0, sticky="w", pady=5)
-        ttk.Spinbox(basic, from_=0.1, to=60, increment=0.5,
-                    textvariable=self.vars["lag_max_sec"], width=10).grid(
-            row=8, column=1, sticky="w", pady=5)
+                row=i, column=0, columnspan=2, sticky="w", pady=3)
         ttk.Label(basic, text="提示：本机网络下的严格剔除更符合电视实际播放。\n"
-                              "组播 rtp/udp 源始终保留。", foreground="#596579",
-                  wraplength=340, justify="left").grid(row=9, column=0, columnspan=2,
-                                                       sticky="w", pady=(12, 4))
+                              "组播 rtp/udp 源不做 HTTP 测速。", foreground="#596579",
+                  wraplength=340, justify="left").grid(
+                      row=10, column=0, columnspan=2, sticky="w", pady=(10, 4))
 
-        advanced.columnconfigure(1, weight=1)
-        fields = (
-            ("测速单条超时（秒）", "speed_timeout"),
-            ("测速并发数", "speed_workers"),
-            ("测速总预算（秒）", "speed_budget_sec"),
-            ("测速条数上限（-1 不限）", "speed_max_items"),
-            ("死链单条超时（秒）", "validate_timeout"),
-            ("死链探测并发数", "validate_workers"),
-            ("死链探测预算（秒）", "validate_budget_sec"),
-            ("清晰度单条超时（秒）", "probe_timeout"),
-            ("清晰度探测并发数", "probe_workers"),
-            ("清晰度探测预算（秒）", "probe_budget_sec"),
-        )
-        for row, (label, key) in enumerate(fields):
-            ttk.Label(advanced, text=label).grid(row=row, column=0, sticky="w", pady=3)
-            ttk.Entry(advanced, textvariable=self.vars[key], width=14).grid(
-                row=row, column=1, sticky="w", pady=3)
-        row = len(fields)
-        ttk.Label(advanced, text="FFprobe 路径（可留空）").grid(row=row, column=0, sticky="w", pady=5)
-        ffrow = ttk.Frame(advanced)
-        ffrow.grid(row=row, column=1, sticky="ew", pady=5)
-        ttk.Entry(ffrow, textvariable=self.vars["ffprobe_path"]).pack(side="left", fill="x", expand=True)
-        ttk.Button(ffrow, text="浏览", command=self.browse_ffprobe).pack(side="left", padx=(4, 0))
-        ttk.Label(advanced, text="留空时自动检测；Windows 缺少时会询问是否下载。",
-                  foreground="#596579", wraplength=320).grid(row=row + 1, column=0,
-                                                              columnspan=2, sticky="w")
+        advanced.columnconfigure(0, weight=1)
+        inner = self.scrollable_frame(advanced)
+        self.option_fields(inner, "测速（首包 + 实测速率）", (
+            ("单条超时（秒）", "speed_timeout"),
+            ("并发线程数", "speed_workers"),
+            ("同一 host 并发上限", "speed_host_concurrency"),
+            ("条数上限（-1 不限）", "speed_max_items"),
+            ("总预算（秒）", "speed_budget_sec"),
+            ("缓存有效期（秒）", "speed_cache_ttl"),
+            ("速率采样字节数", "speed_read_bytes"),
+        ))
+        self.option_fields(inner, "死链探测", (
+            ("单条超时（秒）", "validate_timeout"),
+            ("并发线程数", "validate_workers"),
+            ("同一 host 并发上限", "validate_host_concurrency"),
+            ("条数上限（-1 不限）", "validate_max_items"),
+            ("总预算（秒）", "validate_budget_sec"),
+            ("成功缓存有效期（秒）", "validate_cache_ttl"),
+            ("失败缓存有效期（秒）", "validate_fail_ttl"),
+            ("内容校验采样字节数", "validate_read_bytes"),
+        ))
+        self.option_fields(inner, "清晰度实测（FFprobe）", (
+            ("单条超时（秒）", "probe_timeout"),
+            ("并发线程数", "probe_workers"),
+            ("条数上限（-1 不限）", "probe_max_items"),
+            ("总预算（秒）", "probe_budget_sec"),
+            ("成功缓存有效期（秒）", "probe_cache_ttl"),
+            ("失败缓存有效期（秒）", "probe_fail_cache_ttl"),
+        ))
+        self.option_fields(inner, "首源出图校验", (
+            ("条数上限（-1 不限）", "first_probe_max_items"),
+            ("总预算（秒）", "first_probe_budget_sec"),
+        ))
+        self.option_fields(inner, "源抓取", (
+            ("单条超时（秒）", "request_timeout"),
+            ("镜像超时（秒）", "mirror_timeout"),
+            ("失败重试次数", "max_retry"),
+        ))
+        ttk.Checkbutton(inner, text="GitHub 源启用镜像加速",
+                        variable=self.vars["source_accel"]).pack(
+                            anchor="w", padx=4, pady=(0, 8))
+
+        ff = ttk.LabelFrame(inner, text="FFprobe", padding=8)
+        ff.pack(fill="x", pady=(0, 8))
+        ff.columnconfigure(0, weight=1)
+        ffrow = ttk.Frame(ff)
+        ffrow.grid(row=0, column=0, sticky="ew")
+        ttk.Entry(ffrow, textvariable=self.vars["ffprobe_path"]).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(ffrow, text="浏览", command=self.browse_ffprobe).pack(
+            side="left", padx=(4, 0))
+        ttk.Label(ff, text="留空时自动检测；Windows 缺少时会询问是否下载。",
+                  foreground="#596579", wraplength=320).grid(
+                      row=1, column=0, sticky="w", pady=(4, 0))
 
         controls = ttk.Frame(outer)
         controls.grid(row=4, column=0, sticky="ew")
@@ -866,6 +964,33 @@ class DesktopApp:
                                      font=("Consolas", 9), background="#101722",
                                      foreground="#d9e2ef", insertbackground="#d9e2ef")
         self.log_text.pack(fill="both", expand=True)
+
+    def scrollable_frame(self, parent):
+        """高级设置页：内容超出窗口时提供纵向滚动条。"""
+        tk = self.tk
+        ttk = self.ttk
+        canvas = tk.Canvas(parent, borderwidth=0, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        inner.bind("<Configure>",
+                   lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>",
+                    lambda event: canvas.itemconfigure(window, width=event.width))
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        return inner
+
+    def option_fields(self, parent, title, fields):
+        """把一组带标签的输入框排进高级设置。"""
+        frame = self.ttk.LabelFrame(parent, text=title, padding=8)
+        frame.pack(fill="x", pady=(0, 8))
+        frame.columnconfigure(1, weight=1)
+        for row, (label, key) in enumerate(fields):
+            self.ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            self.ttk.Entry(frame, textvariable=self.vars[key], width=14).grid(
+                row=row, column=1, sticky="w", pady=3)
 
     def path_row(self, parent, row, label, variable, command):
         self.ttk.Label(parent, text=label, width=12).grid(row=row, column=0, sticky="w", pady=4)
@@ -1158,10 +1283,17 @@ class DesktopApp:
         cfg = default_options()
         for key, var in self.vars.items():
             cfg[key] = var.get().strip() if hasattr(var.get(), "strip") else var.get()
-        numeric_float = ("lag_max_sec", "speed_timeout", "validate_timeout", "probe_timeout")
-        numeric_int = ("speed_workers", "speed_budget_sec", "speed_max_items",
-                       "validate_workers", "validate_budget_sec", "probe_workers",
-                       "probe_budget_sec")
+        numeric_float = ("lag_max_sec", "speed_min_kbps", "speed_timeout",
+                         "validate_timeout", "probe_timeout", "request_timeout",
+                         "mirror_timeout")
+        numeric_int = ("speed_workers", "speed_host_concurrency", "speed_budget_sec",
+                       "speed_max_items", "speed_cache_ttl", "speed_read_bytes",
+                       "validate_workers", "validate_host_concurrency",
+                       "validate_budget_sec", "validate_max_items",
+                       "validate_cache_ttl", "validate_fail_ttl", "validate_read_bytes",
+                       "probe_workers", "probe_budget_sec", "probe_max_items",
+                       "probe_cache_ttl", "probe_fail_cache_ttl",
+                       "first_probe_max_items", "first_probe_budget_sec", "max_retry")
         try:
             for key in numeric_float:
                 cfg[key] = float(cfg[key])

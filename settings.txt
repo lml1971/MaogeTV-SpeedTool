@@ -1,6 +1,6 @@
 # ============================================================================
 #  settings.txt —— 细测速 / 清晰度排序 / 死链剔除 的唯一开关文件
-#  改这里 = 改工作流行为；改完提交，下一次工作流运行（或手动 Run workflow）生效。
+#  改这里 = 改工作流行为；图形界面里的「基本设置 / 高级设置」会写入同样的键。
 #  格式：键=值     井号后面的中文是注释，可以随便改注释，别改键名和等号。
 #  说明：所有 TXT 文件与远程源统一执行「内容校验 + 首包严格测速」，无本地豁免。
 # ============================================================================
@@ -37,25 +37,50 @@ FIRST_SOURCE_PROBE=0
 # 0 = 关闭筛选；大于 0 时，网络源首包超过该秒数、测速失败或未测到都剔除。
 # 无法 HTTP 测速的网络 rtp/rtsp/udp 源也按未测剔除。
 LAG_MAX_SEC=2
+# 首包之后的下行速率下限（KB/s，0 = 关闭）。只看首包会放过「首包很快、随后卡住」
+# 的伪活源，这里用真实读取 32KB 的耗时算速率；低于下限视为卡顿源剔除。
+# 只对二进制视频流生效，m3u8/m3u 播放列表本身很小，仍只看首包时间；
+# 音频/广播流码率天然低，也不参与速率下限。
+# 阈值定得很低（24KB/s ≈ 192kbps），远低于任何可用直播码率，避免误删。
+SPEED_MIN_KBPS=24
 
 # ---------- 6. 测速参数（TXT 文件与远程源统一使用，无本地豁免）----------
 # 单条首包探测上限（秒），越小越省时间，但慢源会被判超时。
 SPEED_TIMEOUT=2
 # 并发线程数，越大越快，但可能把同一个小服务器打满。
 SPEED_WORKERS=32
+# 同一 host 的测速并发上限，避免把单台服务器打满造成慢源误判。
+SPEED_HOST_CONCURRENCY=4
 # 单轮最多测多少条；-1 表示不按条数采样，超出时间预算的未测源不会进入产物。
 SPEED_MAX_ITEMS=-1
 # 单轮测速总耗时上限（秒）。默认给足时间全量过一遍，到点才停，剩余留到下次。
 SPEED_BUDGET_SEC=3600
 # 首包结果的有效期（秒）。只复用严格首包版本的有效缓存，旧缓存会重新测。
 SPEED_CACHE_TTL=86400
-# 同一 host 的测速并发上限，避免把单台服务器打满造成慢源误判。
-SPEED_HOST_CONCURRENCY=4
+# 首包之后速率采样的字节数，越大越接近真实码率，但单条耗时略增。
+SPEED_READ_BYTES=32768
 
 # ---------- 7. 全量死链 / 抓流预算（-1 = 不按条数抽样）----------
+VALIDATE_TIMEOUT=5
+VALIDATE_WORKERS=32
+VALIDATE_HOST_CONCURRENCY=3
 VALIDATE_MAX_ITEMS=-1
 VALIDATE_BUDGET_SEC=3600
+VALIDATE_CACHE_TTL=21600
+VALIDATE_FAIL_TTL=900
+VALIDATE_READ_BYTES=32768
+PROBE_TIMEOUT=8
+PROBE_WORKERS=8
 PROBE_MAX_ITEMS=-1
 PROBE_BUDGET_SEC=7200
+PROBE_CACHE_TTL=864000
+PROBE_FAIL_CACHE_TTL=21600
 FIRST_PROBE_MAX_ITEMS=-1
 FIRST_PROBE_BUDGET_SEC=7200
+
+# ---------- 8. 源抓取 ----------
+# 单条上游地址抓取超时、镜像超时与失败重试次数；GitHub 源默认启用镜像加速。
+REQUEST_TIMEOUT=20
+MIRROR_TIMEOUT=15
+MAX_RETRY=2
+SOURCE_ACCEL=1

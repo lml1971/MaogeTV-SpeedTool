@@ -11,6 +11,7 @@ import urllib.error
 from unittest.mock import patch
 
 import aggregate
+import canonical
 import ci_assert
 import output
 import rank_lite
@@ -23,6 +24,7 @@ class FakeResponse:
         self.body = body
         self.error = error
         self.status = status
+        self.headers = {}
 
     def __enter__(self):
         return self
@@ -60,6 +62,58 @@ class SpeedTestTests(unittest.TestCase):
         self.assertEqual(request.call_count, 1)
         self.assertEqual(request.call_args.args[0].get_method(), "GET")
 
+    def test_html_error_page_and_invalid_playlist_are_rejected(self):
+        cases = [
+            ("https://media.test/live", b"<html>404 not found</html>", "error_page"),
+            ("https://media.test/live.m3u8", b"error: no stream", "playlist_invalid"),
+        ]
+        for url, body, reason in cases:
+            with self.subTest(url=url):
+                with patch.object(speed_test_lite.urllib.request, "urlopen",
+                                  return_value=FakeResponse(body=body)):
+                    result = speed_test_lite._probe(url)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["reason"], reason)
+
+    def test_playlist_passes_without_rate_while_media_reports_kbps(self):
+        with patch.object(speed_test_lite.urllib.request, "urlopen",
+                          return_value=FakeResponse(body=b"#EXTM3U\n#EXTINF:5,\nseg.ts\n")):
+            playlist = speed_test_lite._probe("https://media.test/live.m3u8")
+        self.assertTrue(playlist["ok"])
+        self.assertIsNone(playlist["kbps"])
+        with patch.object(speed_test_lite.urllib.request, "urlopen",
+                          return_value=FakeResponse(body=b"G" * 4096)):
+            media = speed_test_lite._probe("https://media.test/live.ts")
+        self.assertTrue(media["ok"])
+        self.assertIsInstance(media["kbps"], float)
+
+    def test_audio_streams_skip_rate_check(self):
+        response = FakeResponse(body=b"ID3" + b"\x00" * 4096)
+        response.headers = {"Content-Type": "audio/mpeg"}
+        with patch.object(speed_test_lite.urllib.request, "urlopen",
+                          return_value=response):
+            result = speed_test_lite._probe("https://media.test/radio.php")
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["kbps"])
+
+    def test_transient_failure_is_retried_but_definitive_404_is_not(self):
+        ok = {"response_time": 0.1, "ok": True, "status": 200,
+              "reason": "ok", "kbps": None}
+        with patch.object(speed_test_lite, "_probe_once",
+                          side_effect=[None, ok]) as probe, \
+                patch.object(speed_test_lite.time, "sleep"):
+            result = speed_test_lite._probe("https://media.test/live")
+        self.assertTrue(result["ok"])
+        self.assertEqual(probe.call_count, 2)
+        dead = {"response_time": 0.05, "ok": False, "status": 404,
+                "reason": "http_404", "kbps": None}
+        with patch.object(speed_test_lite, "_probe_once",
+                          side_effect=[dead, ok]) as probe, \
+                patch.object(speed_test_lite.time, "sleep"):
+            result = speed_test_lite._probe("https://media.test/live")
+        self.assertFalse(result["ok"])
+        self.assertEqual(probe.call_count, 1)
+
     def test_old_or_invalid_cache_is_rejected(self):
         now = time.time()
         version = speed_test_lite.CACHE_VERSION
@@ -78,6 +132,42 @@ class SpeedTestTests(unittest.TestCase):
         for entry in invalid:
             with self.subTest(entry=entry):
                 self.assertFalse(speed_test_lite._cache_valid(entry))
+
+
+class BlacklistRuleTests(unittest.TestCase):
+    def test_group_blacklist_matches_keywords_case_and_full_width(self):
+        keep = "https://net.test/keep"
+        sources = [[
+            ("广告时间", "正常台", "https://net.test/ad"),
+            ("ＴＥＳＴ直播", "正常台", "https://net.test/test"),
+            ("体育频道", "正常台", keep),
+        ]]
+        filtered, dropped = aggregate.apply_group_blacklist(sources, {"广告", "test"})
+        self.assertEqual(dropped, 2)
+        self.assertEqual([url for src in filtered for _, _, url in src], [keep])
+
+    def test_name_blacklist_matches_keywords_before_output(self):
+        keep = "https://net.test/keep"
+        items = [
+            ("体育频道", "正常节目", keep),
+            ("自建分组", "节目广告时间", "https://net.test/ad"),
+            ("自建分组", "ＴＥＳＴ频道", "https://net.test/test"),
+        ]
+        speed_results = {url: {"ok": True, "response_time": 0.1} for _, _, url in items}
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"EARLY_WRITE": "false", "DISABLE_VALIDATE": "1",
+                                        "DISABLE_PROBE": "1", "DISABLE_SPEED": "0",
+                                        "FIRST_SOURCE_PROBE": "0"}), \
+                patch.object(aggregate, "MIN_HEIGHT", 0), \
+                patch.object(aggregate, "SPEED_MIN_KBPS", 0.0), \
+                patch.object(aggregate, "_name_blacklist", return_value={"广告", "test"}), \
+                patch.object(aggregate, "lite_speed_test", return_value=speed_results), \
+                patch.object(aggregate, "cached_heights", return_value={}):
+            dst = os.path.join(tmp, "tv.txt")
+            aggregate.regroup_and_write(items, dst)
+            with open(dst, encoding="utf-8") as f:
+                actual = parse_txt_groups(f.read())
+        self.assertEqual([url for _, _, url in actual], [keep])
 
 
 class AggregationRuleTests(unittest.TestCase):
@@ -114,6 +204,7 @@ class AggregationRuleTests(unittest.TestCase):
                                         "FIRST_SOURCE_PROBE": "0"}), \
                 patch.object(aggregate, "DELETE_MODE", "strict"), \
                 patch.object(aggregate, "MIN_HEIGHT", 1080), \
+                patch.object(aggregate, "SPEED_MIN_KBPS", 0.0), \
                 patch.object(aggregate, "validate_urls", side_effect=validate) as validated, \
                 patch.object(aggregate, "probe_batch", side_effect=probe) as probed, \
                 patch.object(aggregate, "lite_speed_test", return_value=speed_results) as speeded, \
@@ -133,6 +224,32 @@ class AggregationRuleTests(unittest.TestCase):
         for mock in (validated, probed, speeded):
             tested_urls = {url for _, url in mock.call_args.args[0]}
             self.assertEqual(tested_urls, expected_urls)
+
+    def test_strict_speed_stage_drops_low_rate_but_keeps_playlist(self):
+        low = "https://net.test/low-rate"
+        playlist = "https://net.test/playlist"
+        fast = "https://net.test/fast"
+        items = [("央视频道", "CCTV1", low),
+                 ("央视频道", "CCTV1", playlist),
+                 ("央视频道", "CCTV1", fast)]
+        speed_results = {
+            low: {"ok": True, "response_time": 0.2, "kbps": 4.0},
+            playlist: {"ok": True, "response_time": 0.3, "kbps": None},
+            fast: {"ok": True, "response_time": 0.1, "kbps": 300.0},
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"EARLY_WRITE": "false", "DISABLE_VALIDATE": "1",
+                                        "DISABLE_PROBE": "1", "DISABLE_SPEED": "0",
+                                        "FIRST_SOURCE_PROBE": "0"}), \
+                patch.object(aggregate, "MIN_HEIGHT", 0), \
+                patch.object(aggregate, "SPEED_MIN_KBPS", 24.0), \
+                patch.object(aggregate, "lite_speed_test", return_value=speed_results), \
+                patch.object(aggregate, "cached_heights", return_value={}):
+            dst = os.path.join(tmp, "tv.txt")
+            aggregate.regroup_and_write(items, dst)
+            with open(dst, encoding="utf-8") as f:
+                actual = parse_txt_groups(f.read())
+        self.assertEqual({url for _, _, url in actual}, {playlist, fast})
 
     def test_no_speed_results_drops_all_sources(self):
         first = "https://net.test/first"
@@ -177,43 +294,261 @@ class AggregationRuleTests(unittest.TestCase):
                          [fast, middle, slow])
 
 
-class GroupingFallbackTests(unittest.TestCase):
-    def test_unclassified_source_uses_upstream_group(self):
-        url = "https://x.test/a"
-        groups = output.build_groups([("自建分组", "某某频道", url)], sort=False)
-        self.assertEqual(groups, [("自建分组", [("某某频道", url)])])
+class GroupingRuleTests(unittest.TestCase):
+    def test_custom_upstream_group_is_kept_and_placeholder_is_dropped(self):
+        custom = "https://x.test/a"
+        unknown = "https://x.test/b"
+        groups = output.build_groups(
+            [("自建分组", "某某频道", custom), ("未分组", "另一个频道", unknown)],
+            sort=False)
+        self.assertEqual(groups, [("自建分组", [("某某频道", custom)])])
 
-    def test_unusable_upstream_group_falls_into_other(self):
-        url = "https://x.test/b"
-        groups = output.build_groups([("未分组", "某某频道", url)], sort=False)
-        self.assertEqual(groups, [("其他", [("某某频道", url)])])
+    def test_mergeable_upstream_group_names_share_one_group(self):
+        items = [
+            ("☘️广东频道", "未知1", "https://net.test/a"),
+            ("广东频道", "未知2", "https://net.test/b"),
+            ("📡电影频道", "未知丙", "https://net.test/c"),
+            ("🏀体育频道", "未知丁", "https://net.test/d"),
+        ]
+        groups = output.build_groups(items)
+        self.assertEqual([name for name, _ in groups], ["广东频道", "体育频道", "电影频道"])
+        guangdong = next(urls for name, urls in groups if name == "广东频道")
+        self.assertEqual([url for _, url in guangdong],
+                         ["https://net.test/a", "https://net.test/b"])
 
-    def test_standard_upstream_other_order_and_no_pinning(self):
-        items = [("未分组", "某某频道", "https://x.test/1"),
-                 ("自建分组", "另一个频道", "https://x.test/2"),
-                 ("茂哥TV", "还有一个频道", "https://x.test/3"),
-                 ("央视频道", "CCTV1", "https://x.test/4")]
-        groups = output.build_groups(items, sort=False)
-        self.assertEqual([g for g, _ in groups],
-                         ["央视频道", "自建分组", "茂哥TV", "其他"])
-        self.assertEqual(sum(len(items) for _, items in groups), 4)
+    def test_other_channels_match_unique_region_keywords_by_province(self):
+        items = [
+            ("地方频道", "佛山新闻综合", "https://net.test/foshan"),
+            ("📺其他频道", "昆山新闻", "https://net.test/kunshan"),
+            ("地方频道", "河北农民", "https://net.test/hebei"),
+            ("地方频道", "海南少儿", "https://net.test/hainan"),
+            ("地方频道", "东方财经", "https://net.test/media-brand"),
+            ("地方频道", "朝阳新闻", "https://net.test/ambiguous"),
+            ("其他频道", "长安新闻", "https://net.test/ambiguous-other"),
+            ("卫视频道", "湖南卫视", "https://net.test/hunan"),
+            ("地方频道", "普通收藏", "https://net.test/unknown"),
+            ("咪咕视频", "云上潜江", "https://net.test/qianjiang"),
+            ("广东荔枝网", "广东科教", "https://net.test/guangdong-jiaoyu"),
+            ("天翼有线", "东方综合", "https://net.test/tianyi"),
+            ("港澳台频道", "HOY TV", "https://net.test/hoy"),
+            ("印尼频特", "Transtv", "https://net.test/transtv"),
+        ]
+        groups = output.build_groups(items)
+        by_url = {url: group for group, entries in groups for _, url in entries}
+        self.assertEqual(by_url["https://net.test/foshan"], "广东频道")
+        self.assertEqual(by_url["https://net.test/kunshan"], "江苏频道")
+        self.assertEqual(by_url["https://net.test/hebei"], "河北频道")
+        self.assertEqual(by_url["https://net.test/hainan"], "海南频道")
+        self.assertEqual(by_url["https://net.test/media-brand"], "上海频道")
+        self.assertNotIn("https://net.test/ambiguous", by_url)
+        self.assertNotIn("https://net.test/ambiguous-other", by_url)
+        self.assertEqual(by_url["https://net.test/hunan"], "卫视频道")
+        self.assertNotIn("https://net.test/unknown", by_url)
+        self.assertEqual(by_url["https://net.test/qianjiang"], "湖北频道")
+        self.assertEqual(by_url["https://net.test/guangdong-jiaoyu"], "广东频道")
+        self.assertEqual(by_url["https://net.test/hoy"], "香港频道")
+        self.assertEqual(by_url["https://net.test/transtv"], "印度尼西亚频道")
+        self.assertEqual(by_url["https://net.test/tianyi"], "上海频道")
+
+    def test_ground_channels_are_subdivided_by_brand_keywords(self):
+        cases = {
+            "东方影视": "上海频道", "哈哈炫动": "上海频道", "五星体育频道": "上海频道",
+            "魔都眼": "上海频道", "金鹰卡通": "湖南频道", "嘉佳卡通": "广东频道",
+            "优漫卡通": "江苏频道", "中国蓝新闻": "浙江频道", "龙视新闻": "黑龙江频道",
+            "厦视一套": "福建频道", "内蒙新闻": "内蒙古频道", "西安新闻": "陕西频道",
+            "中山综合": "广东频道", "峨眉电影": "四川频道", "象山新闻综合": "浙江频道",
+            "南国都市": "广东频道", "南国都市4K": "广东频道", "中华特产": "数字频道",
+            "经济科教": "广东频道", "Home & Shopping": "数字频道", "Lotte OneTV": "韩国频道",
+            "邵氏武侠": "电影轮播", "网络热曲": "音乐频道",
+            "动作电影": "电影轮播",
+        }
+        items = [("地方频道", name, f"https://net.test/{index}")
+                 for index, name in enumerate(cases)]
+        items.append(("地方频道", "2026-08-27 14:06:22", "https://net.test/junk"))
+        items.append(("地方频道", "CGTN-1", "https://net.test/cgtn-1"))
+        groups = output.build_groups(items)
+        by_url = {url: (group, name) for group, entries in groups for name, url in entries}
+        for index, (name, expected) in enumerate(cases.items()):
+            with self.subTest(name=name):
+                self.assertEqual(by_url[f"https://net.test/{index}"], (expected, name))
+        self.assertEqual(by_url["https://net.test/cgtn-1"][0], "央视频道")
+        self.assertNotIn("https://net.test/junk", by_url)
+
+    def test_unlocatable_channel_is_dropped_instead_of_grouped(self):
+        items = [("地方频道", "某个无法定位的城市台", "https://net.test/none"),
+                 ("地方频道", "新闻综合", "https://net.test/news")]
+        groups = output.build_groups(items)
+        self.assertEqual(groups, [])
+
+    def test_chinese_overseas_groups_follow_satellite_and_foreign_groups_come_last(self):
+        items = [
+            ("美国UA(挂梯子)", "CNN", "https://net.test/us"),
+            ("英国UK(挂梯子)", "BBC News", "https://net.test/uk"),
+            ("音乐广播", "张学友-吻别", "https://net.test/music"),
+            ("体育偏特", "NBA TV", "https://net.test/sport"),
+            ("地方频道", "东方影视", "https://net.test/sh"),
+            ("港澳台", "ViuTV", "https://net.test/hk"),
+            ("港澳台", "台视", "https://net.test/tw"),
+            ("港澳台", "澳门卫视", "https://net.test/mo"),
+            ("🌏国外频道", "CNA", "https://net.test/sg"),
+            ("🌏国外频道", "8TV", "https://net.test/my"),
+            ("卫视频道", "湖南卫视", "https://net.test/ws"),
+        ]
+        groups = output.build_groups(items)
+        self.assertEqual([group for group, _ in groups], [
+            "卫视频道", "香港频道", "澳门频道", "台湾频道", "新加坡频道",
+            "马来西亚频道", "上海频道", "体育频道", "音乐频道",
+            "美国频道", "英国频道",
+        ])
+
+    def test_foreign_channel_uses_country_and_unknown_custom_group_is_kept(self):
+        foreign = "https://net.test/cnn"
+        unknown = "https://net.test/unknown"
+        items = [("境外频道", "CNN", foreign),
+                 ("自有分组", "某个不认识的台", unknown)]
+        groups = output.build_groups(items)
+        self.assertEqual(groups, [("美国频道", [("CNN", foreign)]),
+                                  ("自有分组", [("某个不认识的台", unknown)])])
+
+    def test_singapore_brands_are_grouped_and_asia_names_keep_their_country(self):
+        items = [
+            ("其他频道", "Yey!", "https://net.test/yey"),
+            ("其他频道", "亚洲美食", "https://net.test/afn"),
+            ("其他频道", "Asian Food Network", "https://net.test/afn-en"),
+            ("其他频道", "Bloomberg TV Asia", "https://net.test/bloomberg"),
+            ("地方频道", "EWTN Africa Asia", "https://net.test/ewtn"),
+        ]
+        groups = output.build_groups(items)
+        by_url = {url: group for group, entries in groups for _, url in entries}
+        self.assertEqual(by_url["https://net.test/yey"], "新加坡频道")
+        self.assertEqual(by_url["https://net.test/afn"], "新加坡频道")
+        self.assertEqual(by_url["https://net.test/afn-en"], "新加坡频道")
+        self.assertEqual(by_url["https://net.test/bloomberg"], "美国频道")
+        self.assertEqual(by_url["https://net.test/ewtn"], "美国频道")
+
+    def test_generic_groups_are_classified_or_dropped_and_music_is_merged(self):
+        items = [
+            ("未分组", "周杰伦-晴天", "https://net.test/song"),
+            ("未分组", "Burning", "https://net.test/latin-song"),
+            ("未分组", "完全无法识别", "https://net.test/drop-ungrouped"),
+            ("其他频道", "BBC News", "https://net.test/bbc"),
+            ("其他频道", "CGTN-西班牙语", "https://net.test/cgtn"),
+            ("其他频道", "普通直播", "https://net.test/drop-other"),
+            ("国外频道", "Unknown TV", "https://net.test/drop-foreign"),
+            ("🎵MP3合集", "费玉清", "https://net.test/mp3"),
+            ("地方综合", "春晚1983", "https://net.test/spring"),
+            ("自定义收藏", "某个不认识的台", "https://net.test/custom"),
+        ]
+        groups = output.build_groups(items)
+        by_url = {url: group for group, entries in groups for _, url in entries}
+        self.assertEqual(by_url["https://net.test/song"], "音乐频道")
+        self.assertEqual(by_url["https://net.test/latin-song"], "音乐频道")
+        self.assertEqual(by_url["https://net.test/bbc"], "英国频道")
+        self.assertEqual(by_url["https://net.test/cgtn"], "央视频道")
+        self.assertEqual(by_url["https://net.test/mp3"], "音乐频道")
+        self.assertEqual(by_url["https://net.test/spring"], "春晚频道")
+        self.assertEqual(by_url["https://net.test/custom"], "自定义收藏")
+        self.assertNotIn("https://net.test/drop-ungrouped", by_url)
+        self.assertNotIn("https://net.test/drop-other", by_url)
+        self.assertNotIn("https://net.test/drop-foreign", by_url)
+
+    def test_phoenix_legend_is_music_not_hongkong(self):
+        items = [
+            ("港澳台", "凤凰传奇-温柔姑娘", "https://net.test/phoenix-song"),
+            ("港澳台", "凤凰传奇-歌唱二小放牛郎", "https://net.test/phoenix-song2"),
+            ("港澳台", "凤凰中文", "https://net.test/phoenix-tv"),
+        ]
+        groups = output.build_groups(items)
+        by_url = {url: group for group, entries in groups for _, url in entries}
+        self.assertEqual(by_url["https://net.test/phoenix-song"], "音乐频道")
+        self.assertEqual(by_url["https://net.test/phoenix-song2"], "音乐频道")
+        self.assertEqual(by_url["https://net.test/phoenix-tv"], "香港频道")
+
+    def test_hongkong_taiwan_split_and_unknown_is_discarded(self):
+        items = [
+            ("港澳台", "ViuTV", "https://net.test/viu"),
+            ("港澳台", "纬来综合", "https://net.test/tw"),
+            ("港澳台", "HBO", "https://net.test/hbo"),
+            ("港澳台", "资讯频道", "https://net.test/drop-region"),
+            ("港澳台专区", "NOW新闻台", "https://net.test/now"),
+        ]
+        groups = output.build_groups(items)
+        by_url = {url: group for group, entries in groups for _, url in entries}
+        self.assertEqual(by_url["https://net.test/viu"], "香港频道")
+        self.assertEqual(by_url["https://net.test/now"], "香港频道")
+        self.assertEqual(by_url["https://net.test/tw"], "台湾频道")
+        self.assertEqual(by_url["https://net.test/hbo"], "美国频道")
+        self.assertNotIn("https://net.test/drop-region", by_url)
+
+    def test_source_containers_do_not_survive_as_fallback(self):
+        items = [
+            ("北京银河", "YY用户", "https://net.test/drop-streamer"),
+            ("北京银河", "CCTV1", "https://net.test/cctv"),
+            ("北京银河", "BRTV影视", "https://net.test/brtv"),
+            ("咪咕视频", "十堰新闻综合", "https://net.test/shiyan"),
+            ("北方广电", "鞍山新闻综合", "https://net.test/anshan"),
+            ("📺央卫IPTV", "谍战剧场", "https://net.test/theater"),
+            ("体育频特", "未知体育", "https://net.test/sport"),
+            ("纪录纪实", "未知纪录", "https://net.test/doc"),
+            ("影视轮播", "未知电影", "https://net.test/movie"),
+            ("电影频道", "华语影视", "https://net.test/movie-standard"),
+            ("📺中国国际电视台", "国际新闻", "https://net.test/china-intl"),
+        ]
+        groups = output.build_groups(items)
+        by_url = {url: group for group, entries in groups for _, url in entries}
+        self.assertEqual(by_url["https://net.test/cctv"], "央视频道")
+        self.assertEqual(by_url["https://net.test/brtv"], "北京频道")
+        self.assertEqual(by_url["https://net.test/shiyan"], "湖北频道")
+        self.assertEqual(by_url["https://net.test/anshan"], "辽宁频道")
+        self.assertEqual(by_url["https://net.test/theater"], "剧集轮播")
+        self.assertEqual(by_url["https://net.test/sport"], "体育频道")
+        self.assertEqual(by_url["https://net.test/doc"], "纪实频道")
+        self.assertEqual(by_url["https://net.test/movie"], "电影轮播")
+        self.assertEqual(by_url["https://net.test/movie-standard"], "电影频道")
+        self.assertEqual(by_url["https://net.test/china-intl"], "央视频道")
+        self.assertNotIn("https://net.test/drop-streamer", by_url)
+
+
+class NameCleaningTests(unittest.TestCase):
+    def test_emoji_is_removed_without_removing_plus_sign(self):
+        self.assertEqual(canonical.canonical_name("💚❤️河南卫视4K"), "河南卫视4K")
+        self.assertEqual(canonical.canonical_name("💚FIFA+❤️"), "FIFA+")
 
 
 class CiAssertionTests(unittest.TestCase):
-    def test_network_source_without_speed_result_is_blocked(self):
-        groups = [("其他", [("未知频道", "https://bad.test/live")])]
+    def _run_ci(self, groups, lag="0"):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "tv.txt")
             output.write_txt(groups, path)
             output.write_m3u(groups, os.path.join(tmp, "tv.m3u"))
+            stdout = io.StringIO()
             with patch.object(sys, "argv", ["ci_assert.py", path]), \
-                    patch.object(ci_assert.settings, "get", return_value="2"), \
+                    patch.object(ci_assert.settings, "get", return_value=lag), \
                     patch.object(ci_assert, "cached_results", return_value={}), \
                     patch.object(ci_assert, "cached_heights", return_value={}), \
-                    contextlib.redirect_stdout(io.StringIO()):
+                    contextlib.redirect_stdout(stdout):
                 with self.assertRaises(SystemExit) as exited:
                     ci_assert.main()
-        self.assertEqual(exited.exception.code, 1)
+        return exited.exception.code, stdout.getvalue()
+
+    def test_network_source_without_speed_result_is_blocked(self):
+        groups = [("央视频道", [("CCTV-1 综合", "https://bad.test/live")])]
+        code, _ = self._run_ci(groups, lag="2")
+        self.assertEqual(code, 1)
+
+    def test_channel_name_order_is_enforced(self):
+        groups = [("央视频道", [("CCTV-2 财经", "https://net.test/2"),
+                               ("CCTV-1 综合", "https://net.test/1")])]
+        code, stdout = self._run_ci(groups)
+        self.assertEqual(code, 1)
+        self.assertIn("组内频道未按名称规则排序", stdout)
+
+    def test_group_order_is_enforced(self):
+        groups = [("自建分组", [("自定义台", "https://net.test/custom")]),
+                  ("央视频道", [("CCTV-1 综合", "https://net.test/1")])]
+        code, stdout = self._run_ci(groups)
+        self.assertEqual(code, 1)
+        self.assertIn("分组顺序错误", stdout)
 
     def test_upstream_group_is_allowed_when_speed_passes(self):
         url = "https://ok.test/live"

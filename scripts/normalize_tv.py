@@ -3,8 +3,9 @@
 """normalize_tv.py —— tv.txt / tv.m3u 最终归一、分组、去重与排序。
 
 所有条目先做 canonical 归一，再交给 output.build_groups 统一处理：
-能语义归类的进标准组，认不出的沿用上游组名，上游也没有可用分组的归入
-「其他」；按 URL 全局去重、同频道按缓存速度排序，不设置置顶分组。
+地方/其他频道按唯一地名细分到省组，港澳台、音乐与外国台继续按特征归类；
+其他/未分组、来源容器及无法识别国家的外国台不作兜底，无法可靠归类即舍弃。
+按 URL 全局去重，自定义上游组保留并排在标准组之后。
 """
 import os
 import sys
@@ -22,7 +23,7 @@ OUTPUT = "tv.txt"
 
 
 def _parse_normalized(path: str):
-    """解析 tv.txt，返回 (扁平条目, 结构脏行数)；所有频道名先归一。"""
+    """解析 tv.txt，返回 (扁平条目, 结构脏行数)；频道名先归一。"""
     items = []
     dropped = 0
     current = UNGROUPED
